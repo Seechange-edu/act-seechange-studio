@@ -34,10 +34,12 @@ jobs:
 
       - name: Export deploy vars
         id: deploy-vars
+        env:
+          TEAMS_WEBHOOK_URL: ${{ env.TEAMS_WEBHOOK }}
         run: |
           {
             echo "remote_host=${{ env.REMOTE_HOST }}"
-            echo "teams_webhook=${{ env.TEAMS_WEBHOOK }}"
+            printf 'teams_webhook=%s\n' "$TEAMS_WEBHOOK_URL"
             echo "active=${{ env.ACTIVE }}"
             echo "image_tag=${{ env.BRANCH }}"
             echo "source_repo=Seechange-edu/${{ env.REPOSITORY }}"
@@ -214,6 +216,40 @@ jobs:
           ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
           ECR_TOKEN: ${{ steps.ecr-login-token.outputs.token }}
           IMAGE_URI: ${{ env.IMAGE_URI }}
+
+  notify-teams:
+    needs: action_trigger
+    if: always() && needs.action_trigger.outputs.teams_webhook != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Send deployment result to Teams
+        continue-on-error: true
+        env:
+          WEBHOOK: ${{ needs.action_trigger.outputs.teams_webhook }}
+          PROFILE: ${{ needs.action_trigger.outputs.active }}
+          RESULT: ${{ needs.action_trigger.result }}
+          TAG: ${{ needs.action_trigger.outputs.image_tag || github.event.release.tag_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          jq -n --arg profile "$PROFILE" --arg result "$RESULT" --arg tag "$TAG" --arg url "$RUN_URL" '
+            {type: "message", attachments: [{
+              contentType: "application/vnd.microsoft.card.adaptive",
+              content: {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                type: "AdaptiveCard", version: "1.4",
+                body: [{
+                  type: "TextBlock", weight: "Bolder", wrap: true,
+                  text: ("Studio " + $profile + " deployment: " + $result)
+                }, {
+                  type: "FactSet", facts: [{title: "Tag / branch", value: $tag}]
+                }],
+                actions: [{type: "Action.OpenUrl", title: "View workflow run", url: $url}]
+              }
+            }]}' |
+            curl --fail --silent --show-error --max-time 15 -o /dev/null \
+              -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK"
 
   changelog:
     needs: [action_trigger]
