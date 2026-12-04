@@ -24,6 +24,10 @@ jobs:
       active: ${{ steps.deploy-vars.outputs.active }}
       image_tag: ${{ steps.deploy-vars.outputs.image_tag }}
       source_repo: ${{ steps.deploy-vars.outputs.source_repo }}
+      commit_short: ${{ steps.relinfo.outputs.commit_short }}
+      commit_message: ${{ steps.relinfo.outputs.commit_message }}
+      commit_url: ${{ steps.relinfo.outputs.commit_url }}
+      release_notes: ${{ steps.relinfo.outputs.release_notes }}
       ecr_registry: ${{ steps.login-pf-aws-ecr.outputs.registry }}
     steps:
       - name: get tag info
@@ -51,6 +55,30 @@ jobs:
           repository: SeeChange-edu/${{ env.REPOSITORY }}
           token: ${{ secrets.ACTION_TOKEN }}
           ref: ${{ env.BRANCH }}
+
+      - name: Collect commit and release info
+        id: relinfo
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
+          SOURCE_REPO: ${{ steps.deploy-vars.outputs.source_repo }}
+          REF: ${{ steps.deploy-vars.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          SHORT=$(git rev-parse --short HEAD)
+          SUBJECT=$(git log -1 --pretty=%s)
+          # Branch deploys may have no release. Strip machine metadata and stale failure notices.
+          NOTES=$(gh release view "$REF" --repo "$SOURCE_REPO" --json body -q .body 2>/dev/null \
+            | perl -0pe 's/<!--.*?-->\n?//gs; s/^> ❌ \*\*[^\n]*\n(?:> [^\n]*\n)*\n?//mg' \
+            | jq -Rrs '.[0:1500]' || true)
+          DELIMITER=$(openssl rand -hex 16)
+          {
+            printf 'commit_short=%s\n' "$SHORT"
+            printf 'commit_url=%s/%s/commit/%s\n' "$GITHUB_SERVER_URL" "$SOURCE_REPO" "$SHA"
+            printf 'commit_message<<%s\n%s\n%s\n' "$DELIMITER" "$SUBJECT" "$DELIMITER"
+            printf 'release_notes<<%s\n%s\n%s\n' "$DELIMITER" "$NOTES" "$DELIMITER"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -184,7 +212,7 @@ jobs:
             if printf '%s\n' "${CONTAINERS}" | grep -Fxq -- '${{ env.NAME }}'; then
               docker rm -f "${{ env.NAME }}"
             fi
-            docker run -d \
+            container_id=$(docker run -d \
               --name "${{ env.NAME }}" \
               --user 10001:10001 \
               "$@" \
@@ -196,21 +224,50 @@ jobs:
               --log-opt awslogs-group=/docker/${{ env.NAME }} \
               --log-opt awslogs-stream=${{ env.ACTIVE }} \
               --log-opt awslogs-create-group=true \
-              "${IMAGE_URI}"
-            for i in $(seq 1 40); do
-              if curl -sf "http://127.0.0.1:${{ env.OUT_PORT }}/readyz" >/dev/null; then
-                echo "health check passed on attempt ${i}"
-                exit 0
-              fi
-              STATE=$(docker inspect --format '{{.State.Status}} restarting={{.State.Restarting}} exit={{.State.ExitCode}}' "${{ env.NAME }}" 2>/dev/null || echo missing)
-              echo "health check attempt ${i}: ${STATE}"
-              case "${STATE}" in
-                *restarting=true*) echo "container is restarting; aborting wait"; break ;;
+              "${IMAGE_URI}")
+
+            startup_state() {
+              docker inspect --format '{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}} {{.State.StartedAt}}' "$container_id"
+            }
+
+            # A single ready response does not catch an immediate exit or restart.
+            initial_state=$(startup_state 2>/dev/null || echo missing)
+            deadline=$(($(date +%s) + 120))
+            ready_since=0
+            while [ "$(date +%s)" -lt "$deadline" ]; do
+              state=$(startup_state 2>/dev/null || echo missing)
+              case "$state" in
+                'running 0 0 '*) ;;
+                *) echo "Container failed to stay running during startup: $state"; break ;;
               esac
+              if [ "$state" != "$initial_state" ]; then
+                echo "Container restarted during startup: $state"
+                break
+              fi
+              if status=$(curl --silent --connect-timeout 2 --max-time 5 --output /dev/null \
+                --write-out '%{http_code}' "http://127.0.0.1:${{ env.OUT_PORT }}/readyz") && [ "$status" = 200 ]; then
+                now=$(date +%s)
+                if [ "$ready_since" -eq 0 ]; then
+                  ready_since=$now
+                  echo "Studio is ready; observing stability for 30 seconds"
+                elif [ "$now" -lt "$deadline" ] && [ "$((now - ready_since))" -ge 30 ]; then
+                  state=$(startup_state 2>/dev/null || echo missing)
+                  if [ "$state" != "$initial_state" ]; then
+                    echo "Container exited or restarted during the final readiness probe: $state"
+                    break
+                  fi
+                  echo "Studio startup check passed after 30 seconds of successful readiness probes"
+                  exit 0
+                fi
+              else
+                echo "Studio readiness probe failed (HTTP ${status:-unavailable})"
+                ready_since=0
+              fi
               sleep 3
             done
-            echo "health check failed"
-            docker logs --tail 200 "${{ env.NAME }}" || true
+            echo "Studio startup check failed; last container state:"
+            docker inspect --format '{{json .State}}' "$container_id" || true
+            docker logs --tail 200 "$container_id" || true
             exit 1
         env:
           ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
@@ -230,22 +287,52 @@ jobs:
           PROFILE: ${{ needs.action_trigger.outputs.active }}
           RESULT: ${{ needs.action_trigger.result }}
           TAG: ${{ needs.action_trigger.outputs.image_tag || github.event.release.tag_name }}
+          SOURCE_REPO: ${{ needs.action_trigger.outputs.source_repo || 'Seechange-edu/seechange-studio' }}
+          COMMIT_SHORT: ${{ needs.action_trigger.outputs.commit_short }}
+          COMMIT_MESSAGE: ${{ needs.action_trigger.outputs.commit_message }}
+          COMMIT_URL: ${{ needs.action_trigger.outputs.commit_url }}
+          RELEASE_NOTES: ${{ needs.action_trigger.outputs.release_notes }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          jq -n --arg profile "$PROFILE" --arg result "$RESULT" --arg tag "$TAG" --arg url "$RUN_URL" '
+          jq -n --arg profile "$PROFILE" --arg result "$RESULT" --arg tag "$TAG" --arg url "$RUN_URL" \
+            --arg repo "$SOURCE_REPO" --arg commit "$COMMIT_SHORT" --arg subject "$COMMIT_MESSAGE" \
+            --arg commit_url "$COMMIT_URL" --arg notes "$RELEASE_NOTES" --arg actor "$ACTOR" --arg event "$EVENT" '
             {type: "message", attachments: [{
               contentType: "application/vnd.microsoft.card.adaptive",
+              contentUrl: null,
               content: {
                 "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
                 type: "AdaptiveCard", version: "1.4",
-                body: [{
-                  type: "TextBlock", weight: "Bolder", wrap: true,
-                  text: ("Studio " + $profile + " deployment: " + $result)
-                }, {
-                  type: "FactSet", facts: [{title: "Tag / branch", value: $tag}]
-                }],
-                actions: [{type: "Action.OpenUrl", title: "View workflow run", url: $url}]
+                msteams: {width: "Full"},
+                body: [
+                  {type: "Container", style: (if $result == "success" then "good" else "attention" end), bleed: true,
+                    items: [
+                      {type: "TextBlock", weight: "Bolder", size: "Medium", wrap: true,
+                        text: (if $result == "success" then "✅ Deploy succeeded"
+                          elif $result == "cancelled" then "⚠️ Deploy cancelled"
+                          elif $result == "skipped" then "⚠️ Deploy skipped"
+                          else "❌ Deploy failed" end)},
+                      {type: "TextBlock", text: ($repo + " → " + $profile), spacing: "None", isSubtle: true, wrap: true}
+                    ]},
+                  {type: "FactSet", facts: ([
+                    {title: "Environment", value: $profile},
+                    {title: "Tag / Branch", value: $tag}
+                  ] + (if $commit_url == "" then [] else [
+                    {title: "Commit", value: ("[" + $commit + "](" + $commit_url + ")")},
+                    {title: "Commit message", value: $subject}
+                  ] end) + [
+                    {title: "Triggered by", value: ($actor + " (" + $event + ")")},
+                    {title: "Result", value: $result}
+                  ])},
+                  {type: "TextBlock", text: "**Release notes**", wrap: true, spacing: "Medium"},
+                  {type: "Container", style: "emphasis", items: [{type: "TextBlock", wrap: true,
+                    text: (if $notes == "" then "_(No release notes available.)_" else $notes end)}]}
+                ],
+                actions: ([{type: "Action.OpenUrl", title: "View workflow run", url: $url}] +
+                  (if $commit_url == "" then [] else [{type: "Action.OpenUrl", title: "View commit", url: $commit_url}] end))
               }
             }]}' |
             curl --fail --silent --show-error --max-time 15 -o /dev/null \
