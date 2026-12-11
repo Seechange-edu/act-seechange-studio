@@ -25,7 +25,7 @@ jobs:
       - name: Dispatch the private Studio runner smoke workflow
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RUNNER_SMOKE_STUDIO_TOKEN }}
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
           TARGET: ${{ inputs.target }}
           TEST_ID: ${{ inputs.test_id }}
         run: |
@@ -38,13 +38,20 @@ jobs:
             exit 1
           fi
           if [ -z "$GH_TOKEN" ]; then
-            echo '::error::RUNNER_SMOKE_STUDIO_TOKEN is not configured'
+            echo '::error::ACTION_TOKEN is not configured'
             exit 1
           fi
 
-          jq -n --arg target "$TARGET" --arg id "$TEST_ID" \
-            '{ref: "main", inputs: {target: $target, route: "direct", test_id: $id}}' |
+          studio_repo='Seechange-edu/seechange-studio'
+          studio_ref=$(gh api "repos/$studio_repo" --jq '.default_branch // empty')
+          if [ -z "$studio_ref" ]; then
+            echo '::error::Could not determine the Studio default branch'
+            exit 1
+          fi
+
+          jq -n --arg ref "$studio_ref" --arg target "$TARGET" --arg id "$TEST_ID" \
+            '{ref: $ref, inputs: {target: $target, route: "direct", test_id: $id}}' |
             gh api --method POST \
-              'repos/Seechange-edu/seechange-studio/actions/workflows/runner-smoke.yml/dispatches' \
+              "repos/$studio_repo/actions/workflows/runner-smoke.yml/dispatches" \
               --input - >/dev/null
           printf 'Forwarded smoke test %s to the %s runner\n' "$TEST_ID" "$TARGET"
