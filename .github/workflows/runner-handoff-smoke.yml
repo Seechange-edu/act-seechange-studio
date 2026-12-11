@@ -1,0 +1,50 @@
+name: Studio Runner Handoff Smoke Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Windows runner to check
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+      test_id:
+        description: Correlation ID from the source workflow
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  dispatch-studio-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Dispatch the private Studio runner smoke workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_SMOKE_STUDIO_TOKEN }}
+          TARGET: ${{ inputs.target }}
+          TEST_ID: ${{ inputs.test_id }}
+        run: |
+          case "$TARGET" in
+            dev|prod) ;;
+            *) echo '::error::Smoke target must be dev or prod'; exit 1 ;;
+          esac
+          if [[ ! "$TEST_ID" =~ ^[0-9]+-[0-9]+$ ]]; then
+            echo '::error::Invalid smoke test ID'
+            exit 1
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::RUNNER_SMOKE_STUDIO_TOKEN is not configured'
+            exit 1
+          fi
+
+          jq -n --arg target "$TARGET" --arg id "$TEST_ID" \
+            '{ref: "main", inputs: {target: $target, route: "direct", test_id: $id}}' |
+            gh api --method POST \
+              'repos/Seechange-edu/seechange-studio/actions/workflows/runner-smoke.yml/dispatches' \
+              --input - >/dev/null
+          printf 'Forwarded smoke test %s to the %s runner\n' "$TEST_ID" "$TARGET"
