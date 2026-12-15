@@ -95,9 +95,9 @@ jobs:
             echo '::error::Configure a dedicated absolute POSIX source directory for the renderer images.'
             exit 1
           fi
-          tag="$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          image="$ECR_REGISTRY/$ECR_REPOSITORY/prod"
           for component in adapter pipeline; do
-            image="$ECR_REGISTRY/$ECR_REPOSITORY/renderer/$component"
+            tag="renderer-$component-$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             metadata="$RUNNER_TEMP/$component-build.json"
             docker buildx build --platform linux/amd64 --push \
               --file "$BUILD_CONTEXT/deploy/renderer/$component.Dockerfile" \
