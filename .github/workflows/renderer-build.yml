@@ -1,0 +1,129 @@
+name: Build Studio Renderer Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Studio branch or tag selected for deployment
+        required: true
+        type: string
+      source_sha:
+        description: Exact Studio commit to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-and-handoff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate the source request
+        shell: bash
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if ! git check-ref-format "refs/tags/$SOURCE_REF" || [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Provide a Studio branch or tag and a full Git commit SHA.'
+            exit 1
+          fi
+
+      - name: Check out Studio at the requested commit
+        uses: actions/checkout@v4
+        with:
+          repository: Seechange-edu/seechange-studio
+          token: ${{ secrets.ACTION_TOKEN }}
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify the renderer build inputs
+        shell: bash
+        run: |
+          for dockerfile in deploy/renderer/adapter.Dockerfile deploy/renderer/pipeline.Dockerfile; do
+            if [ ! -f "$dockerfile" ]; then
+              printf '::error::Renderer build input is missing: %s\n' "$dockerfile"
+              exit 1
+            fi
+          done
+
+      - name: Export the requested commit into the renderer build context
+        id: context
+        shell: bash
+        run: |
+          context=$(mktemp -d "$RUNNER_TEMP/studio-renderer.XXXXXXXX")
+          mkdir "$context/source"
+          git archive HEAD -- deploy/renderer | tar -xf - -C "$context"
+          git archive HEAD -- \
+            engine montage assets skill/h3-talking-avatar tools/studio-service.py \
+            backend/requirements.txt backend/requirements-metadata.txt \
+            backend/studio_control backend/tools/build_contract.py \
+            | tar -xf - -C "$context/source"
+          runtime_fingerprint=$(cd "$context/source" && python3 -c \
+            'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))')
+          printf 'directory=%s\n' "$context" >> "$GITHUB_OUTPUT"
+          printf 'runtime_fingerprint=%s\n' "$runtime_fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubActions-ECR-Push
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push the two renderer images
+        id: images
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BUILD_CONTEXT: ${{ steps.context.outputs.directory }}
+          RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
+          STUDIO_SOURCE_ROOT: ${{ vars.STUDIO_RENDERER_SOURCE_ROOT || '/opt/studio' }}
+        run: |
+          : "${ECR_REGISTRY:?ECR login did not return a registry}"
+          : "${ECR_REPOSITORY:?Configure AWS_ECR_REPOSITORY}"
+          if [[ ! "$STUDIO_SOURCE_ROOT" =~ ^(/[[:alnum:]_][[:alnum:]._\ -]*){2,}$ ]]; then
+            echo '::error::Configure a dedicated absolute POSIX source directory for the renderer images.'
+            exit 1
+          fi
+          tag="$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for component in adapter pipeline; do
+            image="$ECR_REGISTRY/$ECR_REPOSITORY/renderer/$component"
+            metadata="$RUNNER_TEMP/$component-build.json"
+            docker buildx build --platform linux/amd64 --push \
+              --file "$BUILD_CONTEXT/deploy/renderer/$component.Dockerfile" \
+              --build-arg "STUDIO_SOURCE_ROOT=$STUDIO_SOURCE_ROOT" \
+              --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+              --label "com.seechange.studio.renderer.component=$component" \
+              --label "com.seechange.studio.renderer.runtime=$RUNTIME_FINGERPRINT" \
+              --tag "$image:$tag" --metadata-file "$metadata" "$BUILD_CONTEXT"
+            digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
+            printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Hand off the digest pair to the Windows runner workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ADAPTER_IMAGE: ${{ steps.images.outputs.adapter_image }}
+          PIPELINE_IMAGE: ${{ steps.images.outputs.pipeline_image }}
+        run: |
+          jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
+            --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
+            '{ref: $ref, inputs: {
+              source_sha: $sha, adapter_image: $adapter, pipeline_image: $pipeline
+            }}' |
+            gh api --method POST \
+              repos/Seechange-edu/seechange-studio/actions/workflows/renderer-apply.yml/dispatches \
+              --input -
