@@ -7,10 +7,18 @@ on:
         description: Studio branch or tag selected for deployment
         required: true
         type: string
+  workflow_call:
+    inputs:
+      source_ref:
+        required: true
+        type: string
       source_sha:
         description: Exact Studio commit to build
         required: true
         type: string
+    secrets:
+      ACTION_TOKEN:
+        required: true
 
 permissions:
   contents: read
@@ -19,7 +27,7 @@ permissions:
 jobs:
   build-and-handoff:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 70
     steps:
       - name: Validate the source request
         shell: bash
@@ -27,7 +35,7 @@ jobs:
           SOURCE_REF: ${{ inputs.source_ref }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          if ! git check-ref-format "refs/tags/$SOURCE_REF" || [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          if ! git check-ref-format "refs/tags/$SOURCE_REF" || [[ -n "$SOURCE_SHA" && ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo '::error::Provide a Studio branch or tag and a full Git commit SHA.'
             exit 1
           fi
@@ -37,12 +45,21 @@ jobs:
         with:
           repository: Seechange-edu/seechange-studio
           token: ${{ secrets.ACTION_TOKEN }}
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ inputs.source_ref }}
           persist-credentials: false
 
       - name: Verify the renderer build inputs
+        id: source
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.source_sha }}
         run: |
+          source_sha=$(git rev-parse HEAD)
+          if [[ -n "$EXPECTED_SHA" && "$source_sha" != "$EXPECTED_SHA" ]]; then
+            echo '::error::The Studio ref moved after the Relay was built.'
+            exit 1
+          fi
+          printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
           for dockerfile in deploy/renderer/adapter.Dockerfile deploy/renderer/pipeline.Dockerfile; do
             if [ ! -f "$dockerfile" ]; then
               printf '::error::Renderer build input is missing: %s\n' "$dockerfile"
@@ -84,7 +101,7 @@ jobs:
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
           BUILD_CONTEXT: ${{ steps.context.outputs.directory }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
           STUDIO_SOURCE_ROOT: ${{ vars.STUDIO_RENDERER_SOURCE_ROOT || '/opt/studio' }}
@@ -110,20 +127,27 @@ jobs:
             printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
           done
 
-      - name: Hand off the digest pair to the Windows runner workflow
+      - name: Deploy the digest pair on Windows and wait for the result
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
           SOURCE_REF: ${{ inputs.source_ref }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
           ADAPTER_IMAGE: ${{ steps.images.outputs.adapter_image }}
           PIPELINE_IMAGE: ${{ steps.images.outputs.pipeline_image }}
+          RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
         run: |
-          jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
+          set -euo pipefail
+          repository=Seechange-edu/seechange-studio
+          run_id=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
             --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
+            --arg fingerprint "$RUNTIME_FINGERPRINT" \
             '{ref: $ref, inputs: {
-              source_sha: $sha, adapter_image: $adapter, pipeline_image: $pipeline
+              source_sha: $sha, adapter_image: $adapter, pipeline_image: $pipeline,
+              runtime_fingerprint: $fingerprint, deploy_prod: "true"
             }}' |
-            gh api --method POST \
-              repos/Seechange-edu/seechange-studio/actions/workflows/renderer-apply.yml/dispatches \
-              --input -
+            gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+              "repos/$repository/actions/workflows/renderer-apply.yml/dispatches" --input - |
+            jq -er '.workflow_run_id | select(type == "number")')
+          printf 'Windows deployment: https://github.com/%s/actions/runs/%s\n' "$repository" "$run_id"
+          timeout 35m gh run watch "$run_id" --repo "$repository" --exit-status --compact --interval 10

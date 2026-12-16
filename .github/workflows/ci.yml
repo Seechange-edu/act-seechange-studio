@@ -24,6 +24,8 @@ jobs:
       active: ${{ steps.deploy-vars.outputs.active }}
       image_tag: ${{ steps.deploy-vars.outputs.image_tag }}
       source_repo: ${{ steps.deploy-vars.outputs.source_repo }}
+      renderer_enabled: ${{ steps.runtime.outputs.renderer_enabled }}
+      source_sha: ${{ steps.runtime.outputs.source_sha }}
       commit_short: ${{ steps.relinfo.outputs.commit_short }}
       commit_message: ${{ steps.relinfo.outputs.commit_message }}
       commit_url: ${{ steps.relinfo.outputs.commit_url }}
@@ -86,25 +88,37 @@ jobs:
           python-version: '3.12'
 
       - name: Package the runtime archive the image build requires
+        id: runtime
         env:
           GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
           STUDIO_SOURCE_REPO: Seechange-edu/${{ env.REPOSITORY }}
+          ACTIVE_PROFILE: ${{ env.ACTIVE }}
         run: |
           set -eu
+          printf 'source_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           python -m pip install -r backend/requirements.txt -r backend/requirements-metadata.txt
           lock=backend/runtime-bundle.json
           if [ ! -f "$lock" ]; then
             python backend/tools/prepare_runtime.py
-            exit
+          else
+            source_tag=$(jq -er '.tag | select(type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$lock")
+            asset=$(jq -er '.asset | select(type == "string" and test("^studio-runtime-[a-f0-9]{12}\\.tar\\.gz$"))' "$lock")
+            sha=$(jq -er '.sha256 | select(type == "string" and test("^[a-f0-9]{64}$"))' "$lock")
+            incoming=$(mktemp -d)
+            gh release download "$source_tag" --repo "$STUDIO_SOURCE_REPO" --pattern "$asset" --dir "$incoming"
+            printf '%s  %s\n' "$sha" "$incoming/$asset" | sha256sum --check
+            python backend/tools/qualify_runtime.py "$incoming/$asset"
+            cp -- "$incoming/$asset" backend/runtime-source.tar.gz
           fi
-          source_tag=$(jq -er '.tag | select(type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$lock")
-          asset=$(jq -er '.asset | select(type == "string" and test("^studio-runtime-[a-f0-9]{12}\\.tar\\.gz$"))' "$lock")
-          sha=$(jq -er '.sha256 | select(type == "string" and test("^[a-f0-9]{64}$"))' "$lock")
-          incoming=$(mktemp -d)
-          gh release download "$source_tag" --repo "$STUDIO_SOURCE_REPO" --pattern "$asset" --dir "$incoming"
-          printf '%s  %s\n' "$sha" "$incoming/$asset" | sha256sum --check
-          python backend/tools/qualify_runtime.py "$incoming/$asset"
-          cp -- "$incoming/$asset" backend/runtime-source.tar.gz
+          if [ "$ACTIVE_PROFILE" = prod ] && [ -f deploy/renderer/apply-prod.cjs ]; then
+            source_fingerprint=$(python -c 'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))')
+            relay_fingerprint=$(tar -xOzf backend/runtime-source.tar.gz runtime-manifest.json | jq -er '.code_sha256')
+            if [ "$source_fingerprint" != "$relay_fingerprint" ]; then
+              echo '::error::The Relay runtime bundle does not match the source being built for Renderer.'
+              exit 1
+            fi
+            echo 'renderer_enabled=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup AWS ECR Details (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -138,6 +152,48 @@ jobs:
           echo "token<<EOF" >> "$GITHUB_OUTPUT"
           echo "$ECR_TOKEN" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Check for active production jobs before replacing Relay
+        if: steps.runtime.outputs.renderer_enabled == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from urllib.parse import urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def profile_parameter(variable):
+              return subprocess.check_output(['node', '--env-file=deploy/renderer/env/prod.env',
+                                              '-p', f'process.env.{variable}'], text=True).strip()
+
+          def parameter(name):
+              return subprocess.check_output(['aws', 'ssm', 'get-parameter', '--name', name,
+                                              '--with-decryption', '--query', 'Parameter.Value',
+                                              '--output', 'text'], text=True).strip()
+
+          origin = parameter(profile_parameter('STUDIO_RENDERER_RELAY_URL_SSM_PARAMETER')).rstrip('/')
+          url = urlsplit(origin)
+          if url.scheme != 'https' or not url.hostname or url.username or url.path or url.query or url.fragment:
+              raise SystemExit('The prod Relay parameter must contain an HTTPS origin.')
+          key = parameter(profile_parameter('STUDIO_RENDERER_SERVICE_KEY_SSM_PARAMETER'))
+          opener = build_opener(NoRedirect())
+          def status(endpoint):
+              request = Request(origin + endpoint, headers={'X-Studio-Key': key})
+              with opener.open(request, timeout=20) as response:
+                  return json.load(response)
+
+          relay = status('/control/v1/status')
+          if relay['native_state']['scheduler_authority'] == 'cloud':
+              raise SystemExit('The production Renderer profile needs a scheduler handover before deploying to this Relay.')
+          jobs = relay['jobs']
+          commands = status('/control/v1/compat/status')['commands']
+          if jobs.get('queued') or jobs.get('claimed') or commands.get('claimed') or commands.get('uncertain'):
+              raise SystemExit('Relay still has active jobs or compatibility commands. Retry when they have cleared.')
+          PY
 
       - name: SSH and run the container
         uses: appleboy/ssh-action@v1.2.0
@@ -274,8 +330,21 @@ jobs:
           ECR_TOKEN: ${{ steps.ecr-login-token.outputs.token }}
           IMAGE_URI: ${{ env.IMAGE_URI }}
 
-  notify-teams:
+  deploy-renderer:
     needs: action_trigger
+    if: needs.action_trigger.outputs.renderer_enabled == 'true'
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/renderer-build.yml
+    with:
+      source_ref: ${{ needs.action_trigger.outputs.image_tag }}
+      source_sha: ${{ needs.action_trigger.outputs.source_sha }}
+    secrets:
+      ACTION_TOKEN: ${{ secrets.ACTION_TOKEN }}
+
+  notify-teams:
+    needs: [action_trigger, deploy-renderer]
     if: always() && needs.action_trigger.outputs.teams_webhook != ''
     runs-on: ubuntu-latest
     permissions: {}
@@ -285,7 +354,7 @@ jobs:
         env:
           WEBHOOK: ${{ needs.action_trigger.outputs.teams_webhook }}
           PROFILE: ${{ needs.action_trigger.outputs.active }}
-          RESULT: ${{ needs.action_trigger.result }}
+          RESULT: ${{ needs.action_trigger.result == 'success' && needs.deploy-renderer.result != 'skipped' && needs.deploy-renderer.result || needs.action_trigger.result }}
           TAG: ${{ needs.action_trigger.outputs.image_tag || github.event.release.tag_name }}
           SOURCE_REPO: ${{ needs.action_trigger.outputs.source_repo || 'Seechange-edu/seechange-studio' }}
           COMMIT_SHORT: ${{ needs.action_trigger.outputs.commit_short }}
