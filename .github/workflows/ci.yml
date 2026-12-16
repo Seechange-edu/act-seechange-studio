@@ -158,7 +158,9 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
+          import re
           import subprocess
+          from pathlib import Path
           from urllib.parse import urlsplit
           from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -188,10 +190,16 @@ jobs:
 
           relay = status('/control/v1/status')
           if relay['native_state']['scheduler_authority'] == 'cloud':
-              raise SystemExit('The production Renderer profile needs a scheduler handover before deploying to this Relay.')
+              if 'scheduler_handover' not in Path('deploy/renderer/apply-prod.cjs').read_text():
+                  raise SystemExit('The selected release does not support the active cloud scheduler handover.')
+              scheduler = status('/control/v1/scheduler/status')
+              if not re.fullmatch(r'[0-9a-f]{64}', scheduler.get('pc_fence_receipt') or '') or scheduler.get('handover_attested') is False:
+                  raise SystemExit('The active Relay scheduler has no valid production PC handover.')
+              if scheduler.get('unresolved_java_effects'):
+                  raise SystemExit('The active Relay scheduler still has unresolved Java operations.')
           jobs = relay['jobs']
           commands = status('/control/v1/compat/status')['commands']
-          if jobs.get('queued') or jobs.get('claimed') or commands.get('claimed') or commands.get('uncertain'):
+          if any(jobs.get(state) for state in ('queued', 'running', 'needs_inspection')) or commands.get('claimed') or commands.get('uncertain'):
               raise SystemExit('Relay still has active jobs or compatibility commands. Retry when they have cleared.')
           PY
 
