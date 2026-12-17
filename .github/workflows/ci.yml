@@ -22,7 +22,8 @@ jobs:
       remote_host: ${{ steps.deploy-vars.outputs.remote_host }}
       teams_webhook: ${{ steps.deploy-vars.outputs.teams_webhook }}
       active: ${{ steps.deploy-vars.outputs.active }}
-      image_tag: ${{ steps.deploy-vars.outputs.image_tag }}
+      release_ref: ${{ steps.deploy-vars.outputs.release_ref }}
+      backend_image_tag: ${{ steps.backend-image.outputs.tag }}
       source_repo: ${{ steps.deploy-vars.outputs.source_repo }}
       renderer_enabled: ${{ steps.runtime.outputs.renderer_enabled }}
       source_sha: ${{ steps.runtime.outputs.source_sha }}
@@ -47,7 +48,7 @@ jobs:
             echo "remote_host=${{ env.REMOTE_HOST }}"
             printf 'teams_webhook=%s\n' "$TEAMS_WEBHOOK_URL"
             echo "active=${{ env.ACTIVE }}"
-            echo "image_tag=${{ env.BRANCH }}"
+            echo "release_ref=${{ env.BRANCH }}"
             echo "source_repo=Seechange-edu/${{ env.REPOSITORY }}"
           } >> "$GITHUB_OUTPUT"
 
@@ -64,7 +65,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
           SOURCE_REPO: ${{ steps.deploy-vars.outputs.source_repo }}
-          REF: ${{ steps.deploy-vars.outputs.image_tag }}
+          REF: ${{ steps.deploy-vars.outputs.release_ref }}
         run: |
           set -euo pipefail
           SHA=$(git rev-parse HEAD)
@@ -134,16 +135,30 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v1
 
       - name: Build and push Docker image
+        id: backend-image
+        shell: bash
         env:
           ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
           ACTIVE: ${{ env.ACTIVE }}
-          tagName: ${{ env.BRANCH }}
+          RELEASE_REF: ${{ steps.deploy-vars.outputs.release_ref }}
         run: |
-          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}/${ACTIVE}:${tagName}"
-          docker build --tag "${IMAGE_URI}" --file backend/Dockerfile backend
-          docker push "${IMAGE_URI}"
-          echo "IMAGE_URI=${IMAGE_URI}" >> "$GITHUB_ENV"
+          tag="$RELEASE_REF"
+          if [[ "$ACTIVE" == prod ]]; then
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "::error::Expected a Studio production release tag."
+              exit 1
+            fi
+            tag="backend-$tag"
+          fi
+          repository="$ECR_REGISTRY/$ECR_REPOSITORY/$ACTIVE"
+          tagged_image="$repository:$tag"
+          docker buildx build --platform linux/amd64 --provenance=false --push \
+            --tag "$tagged_image" --metadata-file "$RUNNER_TEMP/backend-build.json" \
+            --file backend/Dockerfile backend
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/backend-build.json")
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'IMAGE_URI=%s@%s\nIMAGE_TAG_URI=%s\n' "$repository" "$digest" "$tagged_image" >> "$GITHUB_ENV"
 
       - name: Get ECR login token
         id: ecr-login-token
@@ -209,7 +224,7 @@ jobs:
           host: ${{ env.REMOTE_HOST }}
           username: ${{ vars.REMOTE_USER }}
           key: ${{ secrets.REMOTE_SSH_KEY }}
-          envs: ECR_REGISTRY,ECR_TOKEN,IMAGE_URI,RUN_ARGS
+          envs: ECR_REGISTRY,ECR_TOKEN,IMAGE_URI,IMAGE_TAG_URI,RUN_ARGS
           script: |
             set -eu
             # Split optional Docker flags without shell evaluation or globbing.
@@ -320,6 +335,8 @@ jobs:
                     echo "Container exited or restarted during the final readiness probe: $state"
                     break
                   fi
+                  # Only healthy deployments enter the local version list used for rollback retention.
+                  docker tag "${IMAGE_URI}" "${IMAGE_TAG_URI}"
                   echo "Studio startup check passed after 30 seconds of successful readiness probes"
                   exit 0
                 fi
@@ -337,6 +354,7 @@ jobs:
           ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
           ECR_TOKEN: ${{ steps.ecr-login-token.outputs.token }}
           IMAGE_URI: ${{ env.IMAGE_URI }}
+          IMAGE_TAG_URI: ${{ env.IMAGE_TAG_URI }}
 
   deploy-renderer:
     needs: action_trigger
@@ -346,8 +364,9 @@ jobs:
       contents: read
     uses: ./.github/workflows/renderer-build.yml
     with:
-      source_ref: ${{ needs.action_trigger.outputs.image_tag }}
+      source_ref: ${{ needs.action_trigger.outputs.release_ref }}
       source_sha: ${{ needs.action_trigger.outputs.source_sha }}
+      release_tag: ${{ needs.action_trigger.outputs.release_ref }}
     secrets:
       ACTION_TOKEN: ${{ secrets.ACTION_TOKEN }}
 
@@ -363,7 +382,7 @@ jobs:
           WEBHOOK: ${{ needs.action_trigger.outputs.teams_webhook }}
           PROFILE: ${{ needs.action_trigger.outputs.active }}
           RESULT: ${{ needs.action_trigger.result == 'success' && needs.deploy-renderer.result != 'skipped' && needs.deploy-renderer.result || needs.action_trigger.result }}
-          TAG: ${{ needs.action_trigger.outputs.image_tag || github.event.release.tag_name }}
+          TAG: ${{ needs.action_trigger.outputs.release_ref || github.event.release.tag_name }}
           SOURCE_REPO: ${{ needs.action_trigger.outputs.source_repo || 'Seechange-edu/seechange-studio' }}
           COMMIT_SHORT: ${{ needs.action_trigger.outputs.commit_short }}
           COMMIT_MESSAGE: ${{ needs.action_trigger.outputs.commit_message }}
@@ -417,14 +436,14 @@ jobs:
 
   changelog:
     needs: [action_trigger]
-    if: needs.action_trigger.result == 'success' && startsWith(needs.action_trigger.outputs.image_tag, 'v')
+    if: needs.action_trigger.result == 'success' && startsWith(needs.action_trigger.outputs.release_ref, 'v')
     permissions:
       id-token: write
       contents: read
     uses: ./.github/workflows/changelog-run.yml
     with:
       source_repo: ${{ needs.action_trigger.outputs.source_repo }}
-      tag: ${{ needs.action_trigger.outputs.image_tag }}
+      tag: ${{ needs.action_trigger.outputs.release_ref }}
       soft_fail: true
     secrets: inherit
 
@@ -438,7 +457,7 @@ jobs:
         continue-on-error: true
         env:
           WEBHOOK: ${{ needs.action_trigger.outputs.teams_webhook }}
-          TAG: ${{ needs.action_trigger.outputs.image_tag }}
+          TAG: ${{ needs.action_trigger.outputs.release_ref }}
           SOURCE_REPO: ${{ needs.action_trigger.outputs.source_repo }}
           URL: ${{ fromJSON(needs.changelog.outputs.result || '{"branches":[{"url":"","reason":""}]}').branches[0].url }}
           GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
@@ -485,13 +504,13 @@ jobs:
           key: ${{ secrets.REMOTE_SSH_KEY }}
           script: docker image prune --force
 
-      - name: Prune old semver Docker images
+      - name: Prune older local Backend release images
         continue-on-error: true
         uses: appleboy/ssh-action@v1.2.0
         env:
           ECR_REGISTRY: ${{ needs.action_trigger.outputs.ecr_registry }}
           ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ needs.action_trigger.outputs.image_tag }}
+          IMAGE_TAG: ${{ needs.action_trigger.outputs.backend_image_tag }}
           ACTIVE: ${{ needs.action_trigger.outputs.active }}
         with:
           host: ${{ needs.action_trigger.outputs.remote_host }}
@@ -499,32 +518,55 @@ jobs:
           key: ${{ secrets.REMOTE_SSH_KEY }}
           envs: ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG,ACTIVE
           script: |
+            set -eu
             IMAGE_PREFIX="${ECR_REGISTRY}/${ECR_REPOSITORY}/${ACTIVE}"
-            CURRENT="${IMAGE_TAG}"
-            if ! echo "$CURRENT" | grep -qE '^[vV][0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "Skip prune: IMAGE_TAG '${CURRENT}' is not semver"
+            VERSION_PATTERN='^(backend-)?[vV][0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            if [[ ! "$IMAGE_TAG" =~ $VERSION_PATTERN ]]; then
+              echo "Skip prune: '$IMAGE_TAG' is not a Backend release tag"
               exit 0
             fi
-            if ! LOCAL_IMAGES=$(docker images --format '{{.Repository}} {{.Tag}}'); then
-              echo "Skip version prune: could not list local Docker images" >&2
-              exit 0
-            fi
-
-            mapfile -t TAGS < <(
-              awk -v repo="$IMAGE_PREFIX" '$1 == repo { print $2 }' <<< "$LOCAL_IMAGES" \
-                | grep -E '^[vV][0-9]+\.[0-9]+\.[0-9]+$' \
-                | sort -V
-            )
-            if ! grep -Fxq -- "$CURRENT" <<< "$(printf '%s\n' "${TAGS[@]}")"; then
-              echo "Skip version prune: ${IMAGE_PREFIX}:${CURRENT} is not in the local version list"
+            if ! LOCAL_IMAGES=$(docker image ls --no-trunc --format '{{.Repository}} {{.Tag}} {{.ID}}'); then
+              echo "Skip prune: could not list local Docker images" >&2
               exit 0
             fi
 
-            PREV=$(printf '%s\n' "${TAGS[@]}" | sort -V | awk -v cur="$CURRENT" '
-              { a[++n]=$0 }
-              END { for(i=1;i<=n;i++) if(a[i]==cur && i>1) { print a[i-1]; exit } }')
-            for tag in "${TAGS[@]}"; do
-              [ "$tag" = "$CURRENT" ] && continue
-              [ -n "$PREV" ] && [ "$tag" = "$PREV" ] && continue
-              docker rmi "${IMAGE_PREFIX}:${tag}" 2>/dev/null || true
-            done
+            BACKEND_IMAGES=$(awk -v repo="$IMAGE_PREFIX" -v pattern="$VERSION_PATTERN" '
+              $1 == repo && $2 ~ pattern {
+                version=$2; sub(/^backend-/, "", version); sub(/^[vV]/, "", version)
+                print version, $2, $3
+              }' <<< "$LOCAL_IMAGES" | sort -k1,1V -k2,2)
+            CURRENT=$(awk -v tag="$IMAGE_TAG" '$2 == tag {print $1}' <<< "$BACKEND_IMAGES")
+            if [ -z "$CURRENT" ]; then
+              echo "Skip prune: $IMAGE_PREFIX:$IMAGE_TAG is absent from the local image list"
+              exit 0
+            fi
+
+            if ! CONTAINER_IDS=$(docker ps -aq); then
+              echo "Skip prune: could not list containers" >&2
+              exit 0
+            fi
+            PROTECTED_IDS=''
+            if [ -n "$CONTAINER_IDS" ]; then
+              containers=()
+              while IFS= read -r container; do
+                containers+=("$container")
+              done <<< "$CONTAINER_IDS"
+              if ! PROTECTED_IDS=$(docker inspect --format '{{.Image}}' "${containers[@]}"); then
+                echo "Skip prune: could not identify container images" >&2
+                exit 0
+              fi
+            fi
+
+            # Retain all tags of the previous version, the current version, and any newer versions.
+            while read -r tag image_id; do
+              [ -n "$tag" ] || continue
+              if grep -Fxq -- "$image_id" <<< "$PROTECTED_IDS"; then
+                continue
+              fi
+              docker image rm "$IMAGE_PREFIX:$tag" || true
+            done < <(awk -v current="$CURRENT" '
+              $1 == current {exit}
+              $1 != previous {start = NR; previous = $1}
+              {tags[NR] = $2 " " $3}
+              END {for (i = 1; i < start; i++) print tags[i]}
+            ' <<< "$BACKEND_IMAGES")

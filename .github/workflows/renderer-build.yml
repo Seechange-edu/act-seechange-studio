@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Studio branch or tag selected for deployment
+        description: Studio tag or branch name (tag takes precedence)
         required: true
         type: string
   workflow_call:
@@ -14,6 +14,10 @@ on:
         type: string
       source_sha:
         description: Exact Studio commit to build
+        required: true
+        type: string
+      release_tag:
+        description: Studio release tag used for coordinated production images
         required: true
         type: string
     secrets:
@@ -28,35 +32,101 @@ jobs:
   build-and-handoff:
     runs-on: ubuntu-latest
     timeout-minutes: 70
+    concurrency:
+      group: studio-renderer-source-${{ inputs.source_ref }}
+      cancel-in-progress: false
     steps:
-      - name: Validate the source request
+      - name: Resolve the Studio tag or branch
+        id: ref
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
           SOURCE_REF: ${{ inputs.source_ref }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           if ! git check-ref-format "refs/tags/$SOURCE_REF" || [[ -n "$SOURCE_SHA" && ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo '::error::Provide a Studio branch or tag and a full Git commit SHA.'
             exit 1
           fi
+          if [[ -n "$RELEASE_TAG" ]] && {
+            [[ "$RELEASE_TAG" != "$SOURCE_REF" ]] ||
+            [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]];
+          }; then
+            echo '::error::The coordinated release tag must match the requested Studio release ref.'
+            exit 1
+          fi
+          repository=https://github.com/Seechange-edu/seechange-studio.git
+          tag_ref="refs/tags/$SOURCE_REF"
+          branch_ref="refs/heads/$SOURCE_REF"
+          git_remote() {
+            local ref="$1" refs
+            refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              ls-remote --exit-code "$repository" "$@") || return $?
+            awk -v ref="$ref" '
+              $2 == ref {object=$1}
+              $2 == ref "^{}" {commit=$1}
+              END {if (!object) exit 2; print (commit ? commit : object)}
+            ' <<< "$refs"
+          }
+
+          image_version=''
+          if sha=$(git_remote "$tag_ref" "$tag_ref^{}"); then
+            ref="$tag_ref"
+            kind=tag
+            if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_.-]{1,110}$ ]]; then
+              echo '::error::This Studio tag cannot be used in an ECR image tag. Choose a Docker-compatible Studio tag.'
+              exit 1
+            fi
+            image_version="$SOURCE_REF"
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then
+              echo '::error::Could not look up the Studio tag.'
+              exit 1
+            fi
+            if [[ -n "$RELEASE_TAG" ]]; then
+              echo '::error::The coordinated Studio release tag does not exist.'
+              exit 1
+            fi
+            if sha=$(git_remote "$branch_ref"); then
+              ref="$branch_ref"
+              kind=branch
+            else
+              status=$?
+              if [[ "$status" == 2 ]]; then
+                echo '::error::No Studio tag or branch matches the supplied name.'
+              else
+                echo '::error::Could not look up the Studio branch.'
+              fi
+              exit 1
+            fi
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ || ( -n "$SOURCE_SHA" && "$sha" != "$SOURCE_SHA" ) ]]; then
+            echo '::error::The resolved Studio commit is invalid or differs from the Relay build.'
+            exit 1
+          fi
+          printf 'ref=%s\nsha=%s\nimage_version=%s\n' "$ref" "$sha" "$image_version" >> "$GITHUB_OUTPUT"
+          printf 'Studio %s: `%s` at `%s`\n' "$kind" "$SOURCE_REF" "$sha" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check out Studio at the requested commit
         uses: actions/checkout@v4
         with:
           repository: Seechange-edu/seechange-studio
           token: ${{ secrets.ACTION_TOKEN }}
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ steps.ref.outputs.sha }}
           persist-credentials: false
 
       - name: Verify the renderer build inputs
         id: source
         shell: bash
         env:
-          EXPECTED_SHA: ${{ inputs.source_sha }}
+          EXPECTED_SHA: ${{ steps.ref.outputs.sha }}
         run: |
           source_sha=$(git rev-parse HEAD)
-          if [[ -n "$EXPECTED_SHA" && "$source_sha" != "$EXPECTED_SHA" ]]; then
-            echo '::error::The Studio ref moved after the Relay was built.'
+          if [[ "$source_sha" != "$EXPECTED_SHA" ]]; then
+            echo '::error::Checkout did not match the resolved Studio commit.'
             exit 1
           fi
           printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
@@ -95,13 +165,14 @@ jobs:
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push the two renderer images
+      - name: Reuse or build the two Renderer images
         id: images
         shell: bash
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          IMAGE_VERSION: ${{ steps.ref.outputs.image_version }}
           BUILD_CONTEXT: ${{ steps.context.outputs.directory }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
           STUDIO_SOURCE_ROOT: ${{ vars.STUDIO_RENDERER_SOURCE_ROOT || '/opt/studio' }}
@@ -112,9 +183,56 @@ jobs:
             echo '::error::Configure a dedicated absolute POSIX source directory for the renderer images.'
             exit 1
           fi
-          image="$ECR_REGISTRY/$ECR_REPOSITORY/prod"
-          for component in adapter pipeline; do
+          repository="$ECR_REPOSITORY/prod"
+          image="$ECR_REGISTRY/$repository"
+          components=(adapter pipeline)
+          tags=()
+          digests=()
+          # Verify both existing tags before publishing either image.
+          for index in "${!components[@]}"; do
+            component="${components[$index]}"
+            digests[$index]=''
             tag="renderer-$component-$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if [[ -n "$IMAGE_VERSION" ]]; then
+              tag="renderer-$component-$IMAGE_VERSION"
+              result=$(aws ecr batch-get-image --registry-id "${ECR_REGISTRY%%.*}" \
+                --repository-name "$repository" --image-ids "imageTag=$tag" --output json)
+              if digest=$(jq -er --arg tag "$tag" '
+                select(.failures == [] and (.images | length == 1))
+                | .images[0].imageId | select(.imageTag == $tag)
+                | .imageDigest | select(test("^sha256:[0-9a-f]{64}$"))
+              ' <<< "$result"); then
+                docker pull --platform linux/amd64 "$image@$digest"
+                docker image inspect "$image@$digest" | jq -e --arg sha "$SOURCE_SHA" --arg component "$component" \
+                  --arg runtime "$RUNTIME_FINGERPRINT" --arg source_root "$STUDIO_SOURCE_ROOT" '
+                    .[0].Config | .WorkingDir == $source_root
+                      and .Labels["org.opencontainers.image.revision"] == $sha
+                      and .Labels["com.seechange.studio.renderer.component"] == $component
+                      and .Labels["com.seechange.studio.renderer.runtime"] == $runtime
+                  ' > /dev/null || {
+                    echo "::error::Existing Renderer image $tag does not match the selected source, component or runtime."
+                    exit 1
+                  }
+                digests[$index]="$digest"
+                printf 'Reusing %s at %s\n' "$tag" "$digest"
+              elif ! jq -e --arg tag "$tag" '
+                .images == [] and (.failures | length == 1)
+                  and .failures[0].imageId.imageTag == $tag and .failures[0].failureCode == "ImageNotFound"
+              ' <<< "$result" > /dev/null; then
+                echo "::error::Could not verify the ECR tag $tag."
+                exit 1
+              fi
+            fi
+            tags[$index]="$tag"
+          done
+
+          for index in "${!components[@]}"; do
+            component="${components[$index]}"
+            digest="${digests[$index]}"
+            if [[ -n "$digest" ]]; then
+              printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
+              continue
+            fi
             metadata="$RUNNER_TEMP/$component-build.json"
             docker buildx build --platform linux/amd64 --push \
               --file "$BUILD_CONTEXT/deploy/renderer/$component.Dockerfile" \
@@ -122,7 +240,7 @@ jobs:
               --label "org.opencontainers.image.revision=$SOURCE_SHA" \
               --label "com.seechange.studio.renderer.component=$component" \
               --label "com.seechange.studio.renderer.runtime=$RUNTIME_FINGERPRINT" \
-              --tag "$image:$tag" --metadata-file "$metadata" "$BUILD_CONTEXT"
+              --tag "$image:${tags[$index]}" --metadata-file "$metadata" "$BUILD_CONTEXT"
             digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
             printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
           done
@@ -131,7 +249,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
-          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_REF: ${{ steps.ref.outputs.ref }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           ADAPTER_IMAGE: ${{ steps.images.outputs.adapter_image }}
           PIPELINE_IMAGE: ${{ steps.images.outputs.pipeline_image }}
