@@ -278,4 +278,16 @@ jobs:
               "repos/$repository/actions/workflows/renderer-apply.yml/dispatches" --input - |
             jq -er '.workflow_run_id | select(type == "number")')
           printf 'Windows deployment: https://github.com/%s/actions/runs/%s\n' "$repository" "$run_id"
+          # Wait briefly for the newly dispatched run to become visible across GitHub API read replicas.
+          max_attempts=15
+          for attempt in $(seq 1 "$max_attempts"); do
+            if err=$(gh api "repos/$repository/actions/runs/$run_id?exclude_pull_requests=true" 2>&1 >/dev/null); then
+              break
+            fi
+            if ! grep -Fq 'HTTP 404' <<< "$err" || [ "$attempt" -eq "$max_attempts" ]; then
+              printf '%s\n' "$err" >&2
+              exit 1
+            fi
+            sleep 2
+          done
           timeout 35m gh run watch "$run_id" --repo "$repository" --exit-status --compact --interval 10
