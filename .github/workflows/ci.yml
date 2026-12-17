@@ -213,9 +213,18 @@ jobs:
               if scheduler.get('unresolved_java_effects'):
                   raise SystemExit('The active Relay scheduler still has unresolved Java operations.')
           jobs = relay['jobs']
-          commands = status('/control/v1/compat/status')['commands']
-          if any(jobs.get(state) for state in ('queued', 'running', 'needs_inspection')) or commands.get('claimed') or commands.get('uncertain'):
-              raise SystemExit('Relay still has active jobs or compatibility commands. Retry when they have cleared.')
+          compat = status('/control/v1/compat/status')
+          commands = compat.get('write_commands')
+          label = 'compatibility writes'
+          if commands is None:
+              commands = compat['commands']
+              label = 'compatibility commands (legacy Relay totals)'
+          blockers = [f"render jobs {state}={jobs[state]}"
+                      for state in ('queued', 'running', 'needs_inspection') if jobs.get(state)]
+          blockers += [f"{label} {state}={commands[state]}"
+                       for state in ('claimed', 'uncertain') if commands.get(state)]
+          if blockers:
+              raise SystemExit('Relay is busy: ' + ', '.join(blockers))
           PY
 
       - name: SSH and run the container
