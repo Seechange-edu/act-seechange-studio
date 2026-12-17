@@ -242,6 +242,7 @@ jobs:
             set +f
             echo "${ECR_TOKEN}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
             docker pull "${IMAGE_URI}"
+            RUN_IMAGE="${IMAGE_TAG_URI}@${IMAGE_URI##*@}"
             DATA_DIR="/home/forge/seechange-studio/${{ env.ACTIVE }}/data"
             if [ ! -d "${DATA_DIR}" ] || [ -L "${DATA_DIR}" ] ||
                [ "$(stat -c '%u' -- "${DATA_DIR}")" != "$(id -u)" ]; then
@@ -263,9 +264,9 @@ jobs:
               exit 1
             fi
             docker version --format 'Docker server version: {{.Server.Version}}'
-            docker run --rm -i --network none --user 10001:10001 \
+            docker run --rm -i --pull never --network none --user 10001:10001 \
               --mount "type=bind,source=${DATA_DIR},target=/data" \
-              --entrypoint python "${IMAGE_URI}" - <<'PY'
+              --entrypoint python "${RUN_IMAGE}" - <<'PY'
             import os
             from pathlib import Path
             import stat
@@ -301,6 +302,7 @@ jobs:
               docker rm -f "${{ env.NAME }}"
             fi
             container_id=$(docker run -d \
+              --pull never \
               --name "${{ env.NAME }}" \
               --user 10001:10001 \
               "$@" \
@@ -312,7 +314,7 @@ jobs:
               --log-opt awslogs-group=/docker/${{ env.NAME }} \
               --log-opt awslogs-stream=${{ env.ACTIVE }} \
               --log-opt awslogs-create-group=true \
-              "${IMAGE_URI}")
+              "${RUN_IMAGE}")
 
             startup_state() {
               docker inspect --format '{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}} {{.State.StartedAt}}' "$container_id"

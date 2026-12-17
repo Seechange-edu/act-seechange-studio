@@ -229,6 +229,8 @@ jobs:
           for index in "${!components[@]}"; do
             component="${components[$index]}"
             digest="${digests[$index]}"
+            tagged_image="$image:${tags[$index]}"
+            printf '%s_image_tag=%s\n' "$component" "$tagged_image" >> "$GITHUB_OUTPUT"
             if [[ -n "$digest" ]]; then
               printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
               continue
@@ -240,7 +242,7 @@ jobs:
               --label "org.opencontainers.image.revision=$SOURCE_SHA" \
               --label "com.seechange.studio.renderer.component=$component" \
               --label "com.seechange.studio.renderer.runtime=$RUNTIME_FINGERPRINT" \
-              --tag "$image:${tags[$index]}" --metadata-file "$metadata" "$BUILD_CONTEXT"
+              --tag "$tagged_image" --metadata-file "$metadata" "$BUILD_CONTEXT"
             digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
             printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
           done
@@ -253,10 +255,18 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           ADAPTER_IMAGE: ${{ steps.images.outputs.adapter_image }}
           PIPELINE_IMAGE: ${{ steps.images.outputs.pipeline_image }}
+          ADAPTER_IMAGE_TAG: ${{ steps.images.outputs.adapter_image_tag }}
+          PIPELINE_IMAGE_TAG: ${{ steps.images.outputs.pipeline_image_tag }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
         run: |
           set -euo pipefail
           repository=Seechange-edu/seechange-studio
+          # The target workflow runs from the selected Studio commit, which can be an older release.
+          target_workflow=$(git show 'HEAD:.github/workflows/renderer-apply.yml')
+          if grep -Fqx '# studio-renderer-image-reference: tag@digest' <<< "$target_workflow"; then
+            ADAPTER_IMAGE="${ADAPTER_IMAGE_TAG}@${ADAPTER_IMAGE##*@}"
+            PIPELINE_IMAGE="${PIPELINE_IMAGE_TAG}@${PIPELINE_IMAGE##*@}"
+          fi
           run_id=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
             --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
             --arg fingerprint "$RUNTIME_FINGERPRINT" \
