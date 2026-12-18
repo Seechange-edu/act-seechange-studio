@@ -1,0 +1,338 @@
+name: Stage or Deploy Studio Renderer Production
+description: Prepare isolated Docker config, qualify Adapter and Pipeline images, apply production Renderer, and prune old staged images on Windows self-hosted runners.
+
+inputs:
+  source_sha:
+    description: Studio commit used to build both images
+    required: true
+  adapter_image:
+    description: Private ECR Cloud Adapter image URI with SHA-256 digest and optional tag
+    required: true
+  pipeline_image:
+    description: Private ECR Pipeline image URI with SHA-256 digest and optional tag
+    required: true
+  runtime_fingerprint:
+    description: Runtime fingerprint calculated by the build workflow
+    required: false
+    default: ''
+  deploy_prod:
+    description: Apply the qualified pair to production ('true' or 'false')
+    required: false
+    default: 'false'
+  auth_ssm_parameter:
+    description: Optional SSM parameter name for Renderer Basic Auth YAML
+    required: false
+    default: ''
+  auth_username_ssm_parameter:
+    description: Optional SSM parameter name for Renderer Basic Auth username
+    required: false
+    default: ''
+  auth_password_ssm_parameter:
+    description: Optional SSM parameter name for Renderer Basic Auth password
+    required: false
+    default: ''
+  gateway_key_ssm_parameter:
+    description: Optional SSM parameter name for ComfyUI Gateway API key
+    required: false
+    default: ''
+  auth_yaml:
+    description: Optional secret override for Renderer Basic Auth YAML
+    required: false
+    default: ''
+  gateway_key:
+    description: Optional secret override for ComfyUI Gateway API key
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare temporary Docker configuration
+      id: docker-config
+      uses: actions/github-script@v8
+      env:
+        SOURCE_SHA: ${{ inputs.source_sha }}
+        ADAPTER_IMAGE: ${{ inputs.adapter_image }}
+        PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
+      with:
+        script: |
+          const { execFileSync } = require('node:child_process');
+          const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+          const { join } = require('node:path');
+          const { SOURCE_SHA, GITHUB_SHA, ADAPTER_IMAGE, PIPELINE_IMAGE, RUNNER_TEMP } = process.env;
+
+          if (!/^[0-9a-f]{40}$/.test(SOURCE_SHA) || SOURCE_SHA !== GITHUB_SHA) {
+            throw new Error('Select the Studio ref at the commit used to build both images.');
+          }
+          const pattern = /^(([0-9]{12})\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/[a-z0-9._/-]+\/prod)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?@(sha256:[0-9a-f]{64})$/;
+          const adapter = pattern.exec(ADAPTER_IMAGE);
+          const pipeline = pattern.exec(PIPELINE_IMAGE);
+          if (!adapter || !pipeline || adapter[0] !== ADAPTER_IMAGE || pipeline[0] !== PIPELINE_IMAGE ||
+              adapter[1] !== pipeline[1] || adapter[3] === pipeline[3]) {
+            throw new Error('Provide distinct Adapter and Pipeline digests from the same private ECR production repository.');
+          }
+          core.setOutput('repository', adapter[1]);
+          core.setOutput('adapter-digest-ref', `${adapter[1]}@${adapter[3]}`);
+          core.setOutput('pipeline-digest-ref', `${pipeline[1]}@${pipeline[3]}`);
+          const registry = adapter[1].split('/')[0];
+
+          const host = execFileSync('docker.exe', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'inherit'],
+          }).trim();
+          if (!host.startsWith('npipe://')) {
+            throw new Error('Docker preflight requires the local Windows Docker named pipe.');
+          }
+
+          const directory = mkdtempSync(join(RUNNER_TEMP, 'studio-smoke-docker-'));
+          try {
+            // An auth entry prevents Docker from auto-selecting the Windows credential helper.
+            writeFileSync(join(directory, 'config.json'), JSON.stringify({ auths: { [registry]: {} } }), { flag: 'wx' });
+            core.setOutput('directory', directory);
+            core.setOutput('host', host);
+            core.setOutput('registry-account', adapter[2]);
+          } catch (error) {
+            rmSync(directory, { recursive: true, force: true });
+            throw error;
+          }
+
+    - name: Log in to private ECR
+      uses: aws-actions/amazon-ecr-login@v2
+      env:
+        DOCKER_CONFIG: ${{ steps.docker-config.outputs.directory }}
+        DOCKER_HOST: ${{ steps.docker-config.outputs.host }}
+        DOCKER_CONTEXT: ''
+      with:
+        # The cleanup step removes the entire isolated credential store.
+        skip-logout: 'true'
+        registries: ${{ steps.docker-config.outputs.registry-account }}
+
+    - name: Pull and qualify the renderer image pair
+      id: qualification
+      uses: actions/github-script@v8
+      env:
+        DOCKER_CONFIG: ${{ steps.docker-config.outputs.directory }}
+        DOCKER_HOST: ${{ steps.docker-config.outputs.host }}
+        DOCKER_CONTEXT: ''
+        SOURCE_SHA: ${{ inputs.source_sha }}
+        ADAPTER_IMAGE: ${{ inputs.adapter_image }}
+        PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
+        EXPECTED_RUNTIME: ${{ inputs.runtime_fingerprint }}
+        ADAPTER_DIGEST_REF: ${{ steps.docker-config.outputs.adapter-digest-ref }}
+        PIPELINE_DIGEST_REF: ${{ steps.docker-config.outputs.pipeline-digest-ref }}
+        DEPLOY_PROD: ${{ inputs.deploy_prod }}
+      with:
+        script: |
+          const { execFileSync } = require('node:child_process');
+          const { SOURCE_SHA, ADAPTER_IMAGE, PIPELINE_IMAGE, ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF } = process.env;
+
+          function docker(args) {
+            return execFileSync('docker.exe', args, {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'inherit'],
+            }).trim();
+          }
+
+          if (docker(['info', '--format', '{{.OSType}}']) !== 'linux') {
+            throw new Error('The renderer needs a running Linux Docker engine.');
+          }
+          core.info(docker(['compose', 'version']));
+          const images = [
+            ['adapter', ADAPTER_IMAGE, ADAPTER_DIGEST_REF, 'engine.cloud_adapter'],
+            ['pipeline', PIPELINE_IMAGE, PIPELINE_DIGEST_REF, 'montage.queue.cli'],
+          ];
+          let runtimeFingerprint;
+          let sourceRoot;
+          for (const [component, image, digestRef, module] of images) {
+            docker(['pull', '--platform', 'linux/amd64', digestRef]);
+            const config = JSON.parse(docker(['image', 'inspect', '--format', '{{json .Config}}', image]));
+            const labels = config.Labels;
+            if (labels?.['org.opencontainers.image.revision'] !== SOURCE_SHA ||
+                labels?.['com.seechange.studio.renderer.component'] !== component ||
+                !config.WorkingDir?.startsWith('/') ||
+                (sourceRoot && config.WorkingDir !== sourceRoot)) {
+              throw new Error(`The ${component} image labels do not match the requested release.`);
+            }
+            sourceRoot = config.WorkingDir;
+            docker(['run', '--rm', '--pull', 'never', '--network', 'none',
+              '--entrypoint', 'python', image, '-m', module, '--help']);
+            const fingerprint = docker(['run', '--rm', '--pull', 'never', '--network', 'none',
+              '--entrypoint', 'python', image, '-c',
+              'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))']);
+            if (!/^[0-9a-f]{64}$/.test(fingerprint) ||
+                fingerprint !== labels?.['com.seechange.studio.renderer.runtime'] ||
+                (runtimeFingerprint && fingerprint !== runtimeFingerprint)) {
+              throw new Error(`The ${component} image does not match the packaged renderer runtime fingerprint.`);
+            }
+            runtimeFingerprint = fingerprint;
+            if (component === 'pipeline') {
+              core.info(docker(['run', '--rm', '--pull', 'never', '--network', 'none', '--shm-size=256m',
+                '--entrypoint', 'python', image, '-m', 'deploy.renderer.check_render', '--software']));
+            }
+            core.info(`Staged ${component} ${image}`);
+          }
+          if ((process.env.DEPLOY_PROD === 'true' || process.env.EXPECTED_RUNTIME) &&
+              process.env.EXPECTED_RUNTIME !== runtimeFingerprint) {
+            throw new Error('The built runtime fingerprint does not match the staged images.');
+          }
+          // Attach local version tags after qualification so docker image ls shows component tags while pulls stay digest-pinned.
+          for (const [, image, digestRef] of images) {
+            const tagRef = image.slice(0, image.indexOf('@'));
+            const repo = digestRef.slice(0, digestRef.indexOf('@'));
+            if (tagRef !== repo) {
+              docker(['tag', digestRef, tagRef]);
+            }
+          }
+          core.setOutput('fingerprint', runtimeFingerprint);
+          core.setOutput('source-root', sourceRoot);
+          core.notice(`Staged renderer runtime ${runtimeFingerprint} at ${sourceRoot}. Check the active Relay binding before cutover.`);
+
+    - name: Configure, bind and start the production Renderer
+      if: inputs.deploy_prod == 'true'
+      uses: actions/github-script@v8
+      env:
+        DOCKER_CONFIG: ${{ steps.docker-config.outputs.directory }}
+        DOCKER_HOST: ${{ steps.docker-config.outputs.host }}
+        DOCKER_CONTEXT: ''
+        STUDIO_ADAPTER_IMAGE: ${{ inputs.adapter_image }}
+        STUDIO_PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
+        EXPECTED_RUNTIME: ${{ steps.qualification.outputs.fingerprint }}
+        IMAGE_SOURCE_ROOT: ${{ steps.qualification.outputs.source-root }}
+        STUDIO_RENDERER_AUTH_SSM_PARAMETER: ${{ inputs.auth_ssm_parameter }}
+        STUDIO_RENDERER_AUTH_USERNAME_SSM_PARAMETER: ${{ inputs.auth_username_ssm_parameter }}
+        STUDIO_RENDERER_AUTH_PASSWORD_SSM_PARAMETER: ${{ inputs.auth_password_ssm_parameter }}
+        STUDIO_RENDERER_GATEWAY_KEY_SSM_PARAMETER: ${{ inputs.gateway_key_ssm_parameter }}
+        STUDIO_RENDERER_AUTH_YAML: ${{ inputs.auth_yaml }}
+        STUDIO_RENDERER_GATEWAY_KEY: ${{ inputs.gateway_key }}
+      with:
+        script: |
+          const { join } = require('node:path');
+          await require(join(process.env.GITHUB_WORKSPACE, 'deploy/renderer/apply-prod.cjs')).applyProduction({ core });
+
+    - name: Prune old staged renderer images
+      uses: actions/github-script@v8
+      env:
+        DOCKER_CONFIG: ${{ steps.docker-config.outputs.directory }}
+        DOCKER_HOST: ${{ steps.docker-config.outputs.host }}
+        DOCKER_CONTEXT: ''
+        ADAPTER_DIGEST_REF: ${{ steps.docker-config.outputs.adapter-digest-ref }}
+        PIPELINE_DIGEST_REF: ${{ steps.docker-config.outputs.pipeline-digest-ref }}
+        IMAGE_REPOSITORY: ${{ steps.docker-config.outputs.repository }}
+      with:
+        script: |
+          try {
+            const { execFileSync } = require('node:child_process');
+            const { readFileSync, renameSync, writeFileSync } = require('node:fs');
+            const { dirname, join } = require('node:path');
+            const { ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF, IMAGE_REPOSITORY: repository, GITHUB_WORKSPACE } = process.env;
+            const current = [ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF];
+            const prefix = `${repository}@sha256:`;
+            const ledger = join(dirname(GITHUB_WORKSPACE), '.studio-staged-renderer-images.json');
+
+            function docker(args) {
+              return execFileSync('docker.exe', args, {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }).trim();
+            }
+
+            let history;
+            try {
+              history = JSON.parse(readFileSync(ledger, 'utf8'));
+            } catch (error) {
+              if (error.code !== 'ENOENT') throw error;
+              history = { recent: [], pending: [] };
+            }
+            const validImage = image => typeof image === 'string' &&
+              image.startsWith(prefix) && /^[0-9a-f]{64}$/.test(image.slice(prefix.length));
+            if (!Array.isArray(history.recent) || !Array.isArray(history.pending) ||
+                !history.recent.every(pair => Array.isArray(pair) && pair.length === 2 &&
+                  pair[0] !== pair[1] && pair.every(validImage)) || !history.pending.every(validImage) ||
+                !current.every(validImage)) {
+              throw new Error('Staged renderer image history does not match this ECR repository.');
+            }
+
+            const recent = [current, ...history.recent.filter(([adapter, pipeline]) =>
+              adapter !== ADAPTER_DIGEST_REF || pipeline !== PIPELINE_DIGEST_REF)];
+            const retained = new Set(recent.slice(0, 2).flat());
+            const older = new Set([...history.pending, ...recent.slice(2).flat()]);
+            const rows = docker(['image', 'ls', '--digests', '--no-trunc', '--format',
+              '{{.Repository}}@{{.Digest}} {{.ID}}', repository]);
+            const local = new Map();
+            for (const row of rows ? rows.split(/\r?\n/) : []) {
+              const [ref, id] = row.split(' ');
+              if (ref && id && validImage(ref)) local.set(ref, id);
+            }
+            // Include any orphaned local digests in this repository (e.g. from earlier failed runs) in addition to ledger history.
+            for (const ref of local.keys()) {
+              if (!retained.has(ref)) older.add(ref);
+            }
+            history.recent = recent.slice(0, 2);
+            history.pending = [...older].filter(image => !retained.has(image) && local.has(image));
+
+            function save() {
+              writeFileSync(`${ledger}.tmp`, JSON.stringify(history));
+              renameSync(`${ledger}.tmp`, ledger);
+            }
+            save();
+
+            const protectedIds = new Set([...retained].map(image => local.get(image)).filter(Boolean));
+            const containers = docker(['container', 'ls', '--all', '--quiet']);
+            if (containers) {
+              const ids = docker(['container', 'inspect', '--format', '{{.Image}}', ...containers.split(/\r?\n/)]);
+              for (const id of ids.split(/\r?\n/)) protectedIds.add(id);
+            }
+            const tagPrefix = `${repository}:`;
+            const remaining = [];
+            for (const image of history.pending) {
+              const imageId = local.get(image);
+              if (protectedIds.has(imageId)) {
+                core.info(`Keeping staged image ${image} because it is still referenced.`);
+                remaining.push(image);
+                continue;
+              }
+              try {
+                let repoTags = [];
+                if (imageId) {
+                  const raw = docker(['image', 'inspect', '--format', '{{json .RepoTags}}', imageId]);
+                  const parsed = JSON.parse(raw);
+                  if (Array.isArray(parsed)) {
+                    repoTags = parsed.filter(tag => typeof tag === 'string' && tag.startsWith(tagPrefix));
+                  }
+                }
+                for (const tag of repoTags) {
+                  docker(['image', 'rm', tag]);
+                }
+                try {
+                  docker(['image', 'rm', image]);
+                } catch (error) {
+                  if (!repoTags.length || !/No such image/i.test(error.stderr || error.message)) throw error;
+                }
+                core.info(`Removed old staged image ${image}.`);
+              } catch (error) {
+                core.warning(`Could not remove staged image ${image}: ${error.stderr?.trim() || error.message}`);
+                remaining.push(image);
+              }
+            }
+            history.pending = remaining;
+            save();
+            try {
+              const pruned = docker(['image', 'prune', '--force']);
+              if (pruned) core.info(pruned);
+            } catch (error) {
+              core.warning(`Could not prune dangling images: ${error.stderr?.trim() || error.message}`);
+            }
+          } catch (error) {
+            core.warning(`Prune old staged renderer images failed: ${error.stderr?.trim() || error.message}`);
+          }
+
+    - name: Remove temporary Docker configuration
+      if: ${{ always() && steps.docker-config.outputs.directory != '' }}
+      uses: actions/github-script@v8
+      env:
+        TEMP_DOCKER_CONFIG: ${{ steps.docker-config.outputs.directory }}
+      with:
+        script: |
+          const { rmSync } = require('node:fs');
+          rmSync(process.env.TEMP_DOCKER_CONFIG, { recursive: true, force: true });
+          core.info('Removed the temporary Docker configuration.');
