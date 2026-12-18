@@ -130,44 +130,6 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 3
 
-      - name: Login to AWS ECR
-        id: login-pf-aws-ecr
-        uses: aws-actions/amazon-ecr-login@v1
-
-      - name: Build and push Docker image
-        id: backend-image
-        shell: bash
-        env:
-          ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
-          ACTIVE: ${{ env.ACTIVE }}
-          RELEASE_REF: ${{ steps.deploy-vars.outputs.release_ref }}
-        run: |
-          tag="$RELEASE_REF"
-          if [[ "$ACTIVE" == prod ]]; then
-            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-              echo "::error::Expected a Studio production release tag."
-              exit 1
-            fi
-            tag="backend-$tag"
-          fi
-          repository="$ECR_REGISTRY/$ECR_REPOSITORY/$ACTIVE"
-          tagged_image="$repository:$tag"
-          docker buildx build --platform linux/amd64 --provenance=false --push \
-            --tag "$tagged_image" --metadata-file "$RUNNER_TEMP/backend-build.json" \
-            --file backend/Dockerfile backend
-          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/backend-build.json")
-          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-          printf 'IMAGE_URI=%s@%s\nIMAGE_TAG_URI=%s\n' "$repository" "$digest" "$tagged_image" >> "$GITHUB_ENV"
-
-      - name: Get ECR login token
-        id: ecr-login-token
-        run: |
-          ECR_TOKEN=$(aws ecr get-login-password --region ${{ vars.AWS_REGION }})
-          echo "token<<EOF" >> "$GITHUB_OUTPUT"
-          echo "$ECR_TOKEN" >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
-
       - name: Check for active production jobs before replacing Relay
         if: steps.runtime.outputs.renderer_enabled == 'true'
         run: |
@@ -226,6 +188,44 @@ jobs:
           if blockers:
               raise SystemExit('Relay is busy: ' + ', '.join(blockers))
           PY
+
+      - name: Login to AWS ECR
+        id: login-pf-aws-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build and push Docker image
+        id: backend-image
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+          ACTIVE: ${{ env.ACTIVE }}
+          RELEASE_REF: ${{ steps.deploy-vars.outputs.release_ref }}
+        run: |
+          tag="$RELEASE_REF"
+          if [[ "$ACTIVE" == prod ]]; then
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "::error::Expected a Studio production release tag."
+              exit 1
+            fi
+            tag="backend-$tag"
+          fi
+          repository="$ECR_REGISTRY/$ECR_REPOSITORY/$ACTIVE"
+          tagged_image="$repository:$tag"
+          docker buildx build --platform linux/amd64 --provenance=false --push \
+            --tag "$tagged_image" --metadata-file "$RUNNER_TEMP/backend-build.json" \
+            --file backend/Dockerfile backend
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/backend-build.json")
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'IMAGE_URI=%s@%s\nIMAGE_TAG_URI=%s\n' "$repository" "$digest" "$tagged_image" >> "$GITHUB_ENV"
+
+      - name: Get ECR login token
+        id: ecr-login-token
+        run: |
+          ECR_TOKEN=$(aws ecr get-login-password --region ${{ vars.AWS_REGION }})
+          echo "token<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$ECR_TOKEN" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: SSH and run the container
         uses: appleboy/ssh-action@v1.2.0
@@ -459,7 +459,8 @@ jobs:
     secrets: inherit
 
   changelog-notify:
-    needs: [action_trigger, changelog]
+    needs: [action_trigger, deploy-renderer, changelog]
+    if: needs.action_trigger.result == 'success' && (needs.deploy-renderer.result == 'success' || needs.deploy-renderer.result == 'skipped')
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
