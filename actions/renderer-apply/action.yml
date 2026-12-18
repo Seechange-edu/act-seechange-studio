@@ -166,8 +166,23 @@ runs:
             }
             runtimeFingerprint = fingerprint;
             if (component === 'pipeline') {
-              core.info(docker(['run', '--rm', '--pull', 'never', '--network', 'none', '--shm-size=256m',
-                '--entrypoint', 'python', image, '-m', 'deploy.renderer.check_render', '--software']));
+              const { existsSync, readFileSync } = require('node:fs');
+              const { join } = require('node:path');
+              const envFile = process.env.GITHUB_WORKSPACE ? join(process.env.GITHUB_WORKSPACE, 'deploy/renderer/env/prod.env') : '';
+              const useGpu = process.env.DEPLOY_PROD === 'true' && envFile && existsSync(envFile) &&
+                /^\s*STUDIO_PIPELINE_GPU=1\s*$/m.test(readFileSync(envFile, 'utf8'));
+              if (useGpu) {
+                core.info(docker(['run', '--rm', '--pull', 'never', '--network', 'none', '--shm-size=2g',
+                  '--device', '/dev/dxg:/dev/dxg',
+                  '-e', 'DISPLAY=:0', '-e', 'GALLIUM_DRIVER=d3d12',
+                  '-e', 'MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA', '-e', 'LD_LIBRARY_PATH=/usr/lib/wsl/lib',
+                  '-v', '/usr/lib/wsl:/usr/lib/wsl:ro',
+                  '-v', '/run/desktop/mnt/host/wslg/.X11-unix:/tmp/.X11-unix:ro',
+                  '--entrypoint', 'python', image, '-m', 'deploy.renderer.check_render']));
+              } else {
+                core.info(docker(['run', '--rm', '--pull', 'never', '--network', 'none', '--shm-size=256m',
+                  '--entrypoint', 'python', image, '-m', 'deploy.renderer.check_render', '--software']));
+              }
             }
             core.info(`Staged ${component} ${image}`);
           }
