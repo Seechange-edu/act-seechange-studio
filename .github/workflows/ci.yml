@@ -181,10 +181,12 @@ jobs:
           if commands is None:
               commands = compat['commands']
               label = 'compatibility commands (legacy Relay totals)'
-          blockers = [f"render jobs {state}={jobs[state]}"
-                      for state in ('queued', 'running', 'needs_inspection') if jobs.get(state)]
-          blockers += [f"{label} {state}={commands[state]}"
-                       for state in ('claimed', 'uncertain') if commands.get(state)]
+          active_renders = [f"{state}={jobs[state]}"
+                            for state in ('queued', 'running', 'needs_inspection') if jobs.get(state)]
+          if active_renders:
+              print('Active render jobs will pause and resume after deploy: ' + ', '.join(active_renders))
+          blockers = [f"{label} {state}={commands[state]}"
+                      for state in ('claimed', 'uncertain') if commands.get(state)]
           if blockers:
               raise SystemExit('Relay is busy: ' + ', '.join(blockers))
           PY
