@@ -19,24 +19,8 @@ inputs:
     description: Apply the qualified pair to production ('true' or 'false')
     required: false
     default: 'false'
-  auth_ssm_parameter:
-    description: Optional SSM parameter name for Renderer Basic Auth YAML
-    required: false
-    default: ''
-  auth_username_ssm_parameter:
-    description: Optional SSM parameter name for Renderer Basic Auth username
-    required: false
-    default: ''
-  auth_password_ssm_parameter:
-    description: Optional SSM parameter name for Renderer Basic Auth password
-    required: false
-    default: ''
   gateway_key_ssm_parameter:
     description: Optional SSM parameter name for ComfyUI Gateway API key
-    required: false
-    default: ''
-  auth_yaml:
-    description: Optional secret override for Renderer Basic Auth YAML
     required: false
     default: ''
   gateway_key:
@@ -213,11 +197,7 @@ runs:
         STUDIO_PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
         EXPECTED_RUNTIME: ${{ steps.qualification.outputs.fingerprint }}
         IMAGE_SOURCE_ROOT: ${{ steps.qualification.outputs.source-root }}
-        STUDIO_RENDERER_AUTH_SSM_PARAMETER: ${{ inputs.auth_ssm_parameter }}
-        STUDIO_RENDERER_AUTH_USERNAME_SSM_PARAMETER: ${{ inputs.auth_username_ssm_parameter }}
-        STUDIO_RENDERER_AUTH_PASSWORD_SSM_PARAMETER: ${{ inputs.auth_password_ssm_parameter }}
         STUDIO_RENDERER_GATEWAY_KEY_SSM_PARAMETER: ${{ inputs.gateway_key_ssm_parameter }}
-        STUDIO_RENDERER_AUTH_YAML: ${{ inputs.auth_yaml }}
         STUDIO_RENDERER_GATEWAY_KEY: ${{ inputs.gateway_key }}
       with:
         script: |
