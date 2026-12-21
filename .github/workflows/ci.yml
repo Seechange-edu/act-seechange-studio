@@ -369,7 +369,7 @@ jobs:
 
   deploy-renderer:
     needs: action_trigger
-    if: needs.action_trigger.outputs.renderer_enabled == 'true'
+    if: needs.action_trigger.outputs.active == 'prod' && needs.action_trigger.outputs.renderer_enabled == 'true'
     permissions:
       id-token: write
       contents: read

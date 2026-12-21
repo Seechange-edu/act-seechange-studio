@@ -7,6 +7,13 @@ on:
         description: Studio tag or branch name (tag takes precedence)
         required: true
         type: string
+      target_env:
+        description: Target Renderer environment (prod or dev)
+        default: prod
+        type: choice
+        options:
+          - prod
+          - dev
   workflow_call:
     inputs:
       source_ref:
@@ -19,6 +26,10 @@ on:
       release_tag:
         description: Studio release tag used for coordinated production images
         required: true
+        type: string
+      target_env:
+        required: false
+        default: prod
         type: string
     secrets:
       ACTION_TOKEN:
@@ -176,14 +187,19 @@ jobs:
           BUILD_CONTEXT: ${{ steps.context.outputs.directory }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
           STUDIO_SOURCE_ROOT: ${{ vars.STUDIO_RENDERER_SOURCE_ROOT || '/opt/studio' }}
+          TARGET_ENV: ${{ inputs.target_env || 'prod' }}
         run: |
           : "${ECR_REGISTRY:?ECR login did not return a registry}"
           : "${ECR_REPOSITORY:?Configure AWS_ECR_REPOSITORY}"
+          if [[ "$TARGET_ENV" != "prod" && "$TARGET_ENV" != "dev" ]]; then
+            echo '::error::target_env must be prod or dev.'
+            exit 1
+          fi
           if [[ ! "$STUDIO_SOURCE_ROOT" =~ ^(/[[:alnum:]_][[:alnum:]._\ -]*){2,}$ ]]; then
             echo '::error::Configure a dedicated absolute POSIX source directory for the renderer images.'
             exit 1
           fi
-          repository="$ECR_REPOSITORY/prod"
+          repository="$ECR_REPOSITORY/$TARGET_ENV"
           image="$ECR_REGISTRY/$repository"
           components=(adapter pipeline)
           tags=()
@@ -258,6 +274,7 @@ jobs:
           ADAPTER_IMAGE_TAG: ${{ steps.images.outputs.adapter_image_tag }}
           PIPELINE_IMAGE_TAG: ${{ steps.images.outputs.pipeline_image_tag }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
+          TARGET_ENV: ${{ inputs.target_env || 'prod' }}
         run: |
           set -euo pipefail
           repository=Seechange-edu/seechange-studio
@@ -267,13 +284,24 @@ jobs:
             ADAPTER_IMAGE="${ADAPTER_IMAGE_TAG}@${ADAPTER_IMAGE##*@}"
             PIPELINE_IMAGE="${PIPELINE_IMAGE_TAG}@${PIPELINE_IMAGE##*@}"
           fi
-          run_id=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
-            --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
-            --arg fingerprint "$RUNTIME_FINGERPRINT" \
-            '{ref: $ref, inputs: {
-              source_sha: $sha, adapter_image: $adapter, pipeline_image: $pipeline,
-              runtime_fingerprint: $fingerprint, deploy_prod: "true"
-            }}' |
+          if grep -q 'target_env:' <<< "$target_workflow"; then
+            payload=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
+              --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
+              --arg fingerprint "$RUNTIME_FINGERPRINT" --arg env "$TARGET_ENV" \
+              '{ref: $ref, inputs: {
+                source_sha: $sha, adapter_image: $adapter, pipeline_image: $pipeline,
+                runtime_fingerprint: $fingerprint, deploy_prod: "true", target_env: $env
+              }}')
+          else
+            payload=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
+              --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
+              --arg fingerprint "$RUNTIME_FINGERPRINT" \
+              '{ref: $ref, inputs: {
+                source_sha: $sha, adapter_image: $adapter, pipeline_image: $pipeline,
+                runtime_fingerprint: $fingerprint, deploy_prod: "true"
+              }}')
+          fi
+          run_id=$(printf '%s' "$payload" |
             gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
               "repos/$repository/actions/workflows/renderer-apply.yml/dispatches" --input - |
             jq -er '.workflow_run_id | select(type == "number")')

@@ -15,8 +15,12 @@ inputs:
     description: Runtime fingerprint calculated by the build workflow
     required: false
     default: ''
+  target_env:
+    description: Target Renderer environment ('prod' or 'dev')
+    required: false
+    default: 'prod'
   deploy_prod:
-    description: Apply the qualified pair to production ('true' or 'false')
+    description: Apply the qualified pair to the target environment ('true' or 'false')
     required: false
     default: 'false'
   gateway_key_ssm_parameter:
@@ -48,12 +52,12 @@ runs:
           if (!/^[0-9a-f]{40}$/.test(SOURCE_SHA) || SOURCE_SHA !== GITHUB_SHA) {
             throw new Error('Select the Studio ref at the commit used to build both images.');
           }
-          const pattern = /^(([0-9]{12})\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/[a-z0-9._/-]+\/prod)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?@(sha256:[0-9a-f]{64})$/;
+          const pattern = /^(([0-9]{12})\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/[a-z0-9._/-]+\/(?:prod|dev))(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?@(sha256:[0-9a-f]{64})$/;
           const adapter = pattern.exec(ADAPTER_IMAGE);
           const pipeline = pattern.exec(PIPELINE_IMAGE);
           if (!adapter || !pipeline || adapter[0] !== ADAPTER_IMAGE || pipeline[0] !== PIPELINE_IMAGE ||
               adapter[1] !== pipeline[1] || adapter[3] === pipeline[3]) {
-            throw new Error('Provide distinct Adapter and Pipeline digests from the same private ECR production repository.');
+            throw new Error('Provide distinct Adapter and Pipeline digests from the same private ECR environment repository.');
           }
           core.setOutput('repository', adapter[1]);
           core.setOutput('adapter-digest-ref', `${adapter[1]}@${adapter[3]}`);
@@ -226,6 +230,7 @@ runs:
         DOCKER_CONTEXT: ''
         STUDIO_ADAPTER_IMAGE: ${{ inputs.adapter_image }}
         STUDIO_PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
+        STUDIO_RENDERER_ENV: ${{ inputs.target_env || 'prod' }}
         EXPECTED_RUNTIME: ${{ steps.qualification.outputs.fingerprint }}
         IMAGE_SOURCE_ROOT: ${{ steps.qualification.outputs.source-root }}
         STUDIO_RENDERER_GATEWAY_KEY_SSM_PARAMETER: ${{ inputs.gateway_key_ssm_parameter }}
