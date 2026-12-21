@@ -41,8 +41,8 @@ runs:
       with:
         script: |
           const { execFileSync } = require('node:child_process');
-          const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
-          const { join } = require('node:path');
+          const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+          const { dirname, join } = require('node:path');
           const { SOURCE_SHA, GITHUB_SHA, ADAPTER_IMAGE, PIPELINE_IMAGE, RUNNER_TEMP } = process.env;
 
           if (!/^[0-9a-f]{40}$/.test(SOURCE_SHA) || SOURCE_SHA !== GITHUB_SHA) {
@@ -68,10 +68,41 @@ runs:
             throw new Error('Docker preflight requires the local Windows Docker named pipe.');
           }
 
+          const pluginDirs = new Set();
+          try {
+            const rawPlugins = execFileSync('docker.exe', ['info', '--format', '{{json .ClientInfo.Plugins}}'], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+            }).trim();
+            const plugins = rawPlugins ? JSON.parse(rawPlugins) : [];
+            if (Array.isArray(plugins)) {
+              for (const plugin of plugins) {
+                if (typeof plugin?.Path === 'string' && plugin.Path) {
+                  const dir = dirname(plugin.Path);
+                  if (existsSync(dir)) pluginDirs.add(dir);
+                }
+              }
+            }
+          } catch {}
+          for (const candidate of [
+            process.env.DOCKER_CONFIG && join(process.env.DOCKER_CONFIG, 'cli-plugins'),
+            process.env.USERPROFILE && join(process.env.USERPROFILE, '.docker', 'cli-plugins'),
+            process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs', 'Docker', 'Docker', 'resources', 'cli-plugins'),
+            'C:\\Program Files\\Docker\\cli-plugins',
+            'C:\\Program Files\\Docker\\Docker\\resources\\cli-plugins',
+          ]) {
+            if (candidate && existsSync(candidate)) pluginDirs.add(candidate);
+          }
+
           const directory = mkdtempSync(join(RUNNER_TEMP, 'studio-smoke-docker-'));
           try {
-            // An auth entry prevents Docker from auto-selecting the Windows credential helper.
-            writeFileSync(join(directory, 'config.json'), JSON.stringify({ auths: { [registry]: {} } }), { flag: 'wx' });
+            // Preserve CLI plugins (e.g. docker-compose on per-user Docker Desktop installs) while keeping auth isolated.
+            const config = {
+              auths: { [registry]: {} },
+              ...(pluginDirs.size > 0 && { cliPluginsExtraDirs: [...pluginDirs] }),
+            };
+            writeFileSync(join(directory, 'config.json'), JSON.stringify(config), { flag: 'wx' });
+            if (pluginDirs.size > 0) core.info(`Docker CLI plugin dirs: ${[...pluginDirs].join(', ')}`);
             core.setOutput('directory', directory);
             core.setOutput('host', host);
             core.setOutput('registry-account', adapter[2]);
