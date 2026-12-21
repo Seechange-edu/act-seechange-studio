@@ -3,14 +3,20 @@ description: Prepare isolated Docker config, qualify Adapter and Pipeline images
 
 inputs:
   source_sha:
-    description: Studio commit used to build both images
+    description: Studio commit used to build the image(s)
     required: true
+  components:
+    description: Which Renderer component(s) to deploy ('all', 'adapter', or 'pipeline')
+    required: false
+    default: 'all'
   adapter_image:
-    description: Private ECR Cloud Adapter image URI with SHA-256 digest and optional tag
-    required: true
+    description: Private ECR Cloud Adapter image URI with SHA-256 digest and optional tag (required for all/adapter)
+    required: false
+    default: ''
   pipeline_image:
-    description: Private ECR Pipeline image URI with SHA-256 digest and optional tag
-    required: true
+    description: Private ECR Pipeline image URI with SHA-256 digest and optional tag (required for all/pipeline)
+    required: false
+    default: ''
   runtime_fingerprint:
     description: Runtime fingerprint calculated by the build workflow
     required: false
@@ -40,6 +46,7 @@ runs:
       uses: actions/github-script@v8
       env:
         SOURCE_SHA: ${{ inputs.source_sha }}
+        COMPONENTS: ${{ inputs.components || 'all' }}
         ADAPTER_IMAGE: ${{ inputs.adapter_image }}
         PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
       with:
@@ -47,22 +54,31 @@ runs:
           const { execFileSync } = require('node:child_process');
           const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
           const { dirname, join } = require('node:path');
-          const { SOURCE_SHA, GITHUB_SHA, ADAPTER_IMAGE, PIPELINE_IMAGE, RUNNER_TEMP } = process.env;
+          const { SOURCE_SHA, GITHUB_SHA, COMPONENTS, ADAPTER_IMAGE, PIPELINE_IMAGE, RUNNER_TEMP } = process.env;
 
+          if (!['all', 'adapter', 'pipeline'].includes(COMPONENTS)) {
+            throw new Error(`Invalid components value: ${COMPONENTS}`);
+          }
           if (!/^[0-9a-f]{40}$/.test(SOURCE_SHA) || SOURCE_SHA !== GITHUB_SHA) {
-            throw new Error('Select the Studio ref at the commit used to build both images.');
+            throw new Error('Select the Studio ref at the commit used to build the image(s).');
           }
           const pattern = /^(([0-9]{12})\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/[a-z0-9._/-]+\/(?:prod|dev))(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?@(sha256:[0-9a-f]{64})$/;
-          const adapter = pattern.exec(ADAPTER_IMAGE);
-          const pipeline = pattern.exec(PIPELINE_IMAGE);
-          if (!adapter || !pipeline || adapter[0] !== ADAPTER_IMAGE || pipeline[0] !== PIPELINE_IMAGE ||
-              adapter[1] !== pipeline[1] || adapter[3] === pipeline[3]) {
+          const adapter = (COMPONENTS === 'all' || COMPONENTS === 'adapter') ? pattern.exec(ADAPTER_IMAGE) : null;
+          const pipeline = (COMPONENTS === 'all' || COMPONENTS === 'pipeline') ? pattern.exec(PIPELINE_IMAGE) : null;
+          if ((COMPONENTS === 'all' || COMPONENTS === 'adapter') && (!adapter || adapter[0] !== ADAPTER_IMAGE)) {
+            throw new Error('Provide a valid digest-pinned Adapter image URI.');
+          }
+          if ((COMPONENTS === 'all' || COMPONENTS === 'pipeline') && (!pipeline || pipeline[0] !== PIPELINE_IMAGE)) {
+            throw new Error('Provide a valid digest-pinned Pipeline image URI.');
+          }
+          if (adapter && pipeline && (adapter[1] !== pipeline[1] || adapter[3] === pipeline[3])) {
             throw new Error('Provide distinct Adapter and Pipeline digests from the same private ECR environment repository.');
           }
-          core.setOutput('repository', adapter[1]);
-          core.setOutput('adapter-digest-ref', `${adapter[1]}@${adapter[3]}`);
-          core.setOutput('pipeline-digest-ref', `${pipeline[1]}@${pipeline[3]}`);
-          const registry = adapter[1].split('/')[0];
+          const primary = adapter || pipeline;
+          core.setOutput('repository', primary[1]);
+          core.setOutput('adapter-digest-ref', adapter ? `${adapter[1]}@${adapter[3]}` : '');
+          core.setOutput('pipeline-digest-ref', pipeline ? `${pipeline[1]}@${pipeline[3]}` : '');
+          const registry = primary[1].split('/')[0];
 
           const host = execFileSync('docker.exe', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], {
             encoding: 'utf8',
@@ -109,7 +125,7 @@ runs:
             if (pluginDirs.size > 0) core.info(`Docker CLI plugin dirs: ${[...pluginDirs].join(', ')}`);
             core.setOutput('directory', directory);
             core.setOutput('host', host);
-            core.setOutput('registry-account', adapter[2]);
+            core.setOutput('registry-account', primary[2]);
           } catch (error) {
             rmSync(directory, { recursive: true, force: true });
             throw error;
@@ -134,16 +150,18 @@ runs:
         DOCKER_HOST: ${{ steps.docker-config.outputs.host }}
         DOCKER_CONTEXT: ''
         SOURCE_SHA: ${{ inputs.source_sha }}
+        COMPONENTS: ${{ inputs.components || 'all' }}
         ADAPTER_IMAGE: ${{ inputs.adapter_image }}
         PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
         EXPECTED_RUNTIME: ${{ inputs.runtime_fingerprint }}
         ADAPTER_DIGEST_REF: ${{ steps.docker-config.outputs.adapter-digest-ref }}
         PIPELINE_DIGEST_REF: ${{ steps.docker-config.outputs.pipeline-digest-ref }}
+        TARGET_ENV: ${{ inputs.target_env || 'prod' }}
         DEPLOY_PROD: ${{ inputs.deploy_prod }}
       with:
         script: |
           const { execFileSync } = require('node:child_process');
-          const { SOURCE_SHA, ADAPTER_IMAGE, PIPELINE_IMAGE, ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF } = process.env;
+          const { SOURCE_SHA, COMPONENTS, ADAPTER_IMAGE, PIPELINE_IMAGE, ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF } = process.env;
 
           function docker(args) {
             return execFileSync('docker.exe', args, {
@@ -156,13 +174,16 @@ runs:
             throw new Error('The renderer needs a running Linux Docker engine.');
           }
           core.info(docker(['compose', 'version']));
-          const images = [
-            ['adapter', ADAPTER_IMAGE, ADAPTER_DIGEST_REF, 'engine.cloud_adapter'],
-            ['pipeline', PIPELINE_IMAGE, PIPELINE_DIGEST_REF, 'montage.queue.cli'],
-          ];
+          const images = [];
+          if (COMPONENTS === 'all' || COMPONENTS === 'adapter') {
+            images.push(['adapter', ADAPTER_IMAGE, ADAPTER_DIGEST_REF]);
+          }
+          if (COMPONENTS === 'all' || COMPONENTS === 'pipeline') {
+            images.push(['pipeline', PIPELINE_IMAGE, PIPELINE_DIGEST_REF]);
+          }
           let runtimeFingerprint;
           let sourceRoot;
-          for (const [component, image, digestRef, module] of images) {
+          for (const [component, image, digestRef] of images) {
             docker(['pull', '--platform', 'linux/amd64', digestRef]);
             const config = JSON.parse(docker(['image', 'inspect', '--format', '{{json .Config}}', image]));
             const labels = config.Labels;
@@ -173,11 +194,14 @@ runs:
               throw new Error(`The ${component} image labels do not match the requested release.`);
             }
             sourceRoot = config.WorkingDir;
+            const modCheck = component === 'adapter'
+              ? "import importlib.util, subprocess, sys; m = 'adapter.cloud_adapter' if importlib.util.find_spec('adapter') else 'engine.cloud_adapter'; sys.exit(subprocess.call([sys.executable, '-m', m, '--help']))"
+              : "import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-m', 'montage.queue.cli', '--help']))";
             docker(['run', '--rm', '--pull', 'never', '--network', 'none',
-              '--entrypoint', 'python', image, '-m', module, '--help']);
+              '--entrypoint', 'python', image, '-c', modCheck]);
+            const fpCheck = "import importlib.util; m = 'shared.studio_contract.state_contract' if importlib.util.find_spec('shared') else 'backend.studio_control.state_contract'; print(__import__(m, fromlist=['code_fingerprint']).code_fingerprint('.'))";
             const fingerprint = docker(['run', '--rm', '--pull', 'never', '--network', 'none',
-              '--entrypoint', 'python', image, '-c',
-              'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))']);
+              '--entrypoint', 'python', image, '-c', fpCheck]);
             if (!/^[0-9a-f]{64}$/.test(fingerprint) ||
                 fingerprint !== labels?.['com.seechange.studio.renderer.runtime'] ||
                 (runtimeFingerprint && fingerprint !== runtimeFingerprint)) {
@@ -187,7 +211,7 @@ runs:
             if (component === 'pipeline') {
               const { existsSync, readFileSync } = require('node:fs');
               const { join } = require('node:path');
-              const envFile = process.env.GITHUB_WORKSPACE ? join(process.env.GITHUB_WORKSPACE, 'deploy/renderer/env/prod.env') : '';
+              const envFile = process.env.GITHUB_WORKSPACE ? join(process.env.GITHUB_WORKSPACE, 'deploy/renderer/env', `${process.env.TARGET_ENV || 'prod'}.env`) : '';
               const useGpu = process.env.DEPLOY_PROD === 'true' && envFile && existsSync(envFile) &&
                 /^\s*STUDIO_PIPELINE_GPU=1\s*$/m.test(readFileSync(envFile, 'utf8'));
               if (useGpu) {
@@ -230,6 +254,7 @@ runs:
         DOCKER_CONTEXT: ''
         STUDIO_ADAPTER_IMAGE: ${{ inputs.adapter_image }}
         STUDIO_PIPELINE_IMAGE: ${{ inputs.pipeline_image }}
+        STUDIO_RENDERER_COMPONENTS: ${{ inputs.components || 'all' }}
         STUDIO_RENDERER_ENV: ${{ inputs.target_env || 'prod' }}
         EXPECTED_RUNTIME: ${{ steps.qualification.outputs.fingerprint }}
         IMAGE_SOURCE_ROOT: ${{ steps.qualification.outputs.source-root }}
@@ -256,6 +281,10 @@ runs:
             const { readFileSync, renameSync, writeFileSync } = require('node:fs');
             const { dirname, join } = require('node:path');
             const { ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF, IMAGE_REPOSITORY: repository, GITHUB_WORKSPACE } = process.env;
+            if (!ADAPTER_DIGEST_REF || !PIPELINE_DIGEST_REF) {
+              core.info('Skipping paired image history prune on single-component deploy.');
+              return;
+            }
             const current = [ADAPTER_DIGEST_REF, PIPELINE_DIGEST_REF];
             const prefix = `${repository}@sha256:`;
             const ledger = join(dirname(GITHUB_WORKSPACE), '.studio-staged-renderer-images.json');
