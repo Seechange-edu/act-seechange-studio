@@ -14,6 +14,14 @@ on:
         options:
           - prod
           - dev
+      components:
+        description: Which Renderer component(s) to build and deploy (all, adapter, or pipeline)
+        default: all
+        type: choice
+        options:
+          - all
+          - adapter
+          - pipeline
   workflow_call:
     inputs:
       source_ref:
@@ -30,6 +38,10 @@ on:
       target_env:
         required: false
         default: prod
+        type: string
+      components:
+        required: false
+        default: all
         type: string
     secrets:
       ACTION_TOKEN:
@@ -134,10 +146,15 @@ jobs:
         shell: bash
         env:
           EXPECTED_SHA: ${{ steps.ref.outputs.sha }}
+          REQUESTED_COMPONENTS: ${{ inputs.components || 'all' }}
         run: |
           source_sha=$(git rev-parse HEAD)
           if [[ "$source_sha" != "$EXPECTED_SHA" ]]; then
             echo '::error::Checkout did not match the resolved Studio commit.'
+            exit 1
+          fi
+          if [[ "$REQUESTED_COMPONENTS" != "all" && "$REQUESTED_COMPONENTS" != "adapter" && "$REQUESTED_COMPONENTS" != "pipeline" ]]; then
+            echo "::error::Invalid components value: $REQUESTED_COMPONENTS"
             exit 1
           fi
           printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
@@ -151,17 +168,41 @@ jobs:
       - name: Export the requested commit into the renderer build context
         id: context
         shell: bash
+        env:
+          REQUESTED_COMPONENTS: ${{ inputs.components || 'all' }}
         run: |
+          set -euo pipefail
           context=$(mktemp -d "$RUNNER_TEMP/studio-renderer.XXXXXXXX")
-          mkdir "$context/source"
-          git archive HEAD -- deploy/renderer | tar -xf - -C "$context"
-          git archive HEAD -- \
-            engine montage assets skill/h3-talking-avatar tools/studio-service.py \
-            backend/requirements.txt backend/requirements-metadata.txt \
-            backend/studio_control backend/tools/build_contract.py \
-            | tar -xf - -C "$context/source"
-          runtime_fingerprint=$(cd "$context/source" && python3 -c \
-            'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))')
+          if [ -f shared/studio_contract/components.py ]; then
+            echo 'layout=separated' >> "$GITHUB_OUTPUT"
+            runtime_fingerprint=$(python3 -c \
+              'from shared.studio_contract.state_contract import code_fingerprint; print(code_fingerprint("."))')
+            selected=()
+            if [[ "$REQUESTED_COMPONENTS" == "all" || "$REQUESTED_COMPONENTS" == "adapter" ]]; then
+              selected+=(adapter)
+            fi
+            if [[ "$REQUESTED_COMPONENTS" == "all" || "$REQUESTED_COMPONENTS" == "pipeline" ]]; then
+              selected+=(pipeline)
+            fi
+            for component in "${selected[@]}"; do
+              cdir="$context/$component"
+              mkdir -p "$cdir/source"
+              git archive HEAD -- deploy/renderer | tar -xf - -C "$cdir"
+              python3 -m shared.studio_contract.components stage "$component" --repo . --dest "$cdir/source"
+            done
+          else
+            # Legacy layout compatibility (e.g. rollback to v0.1.40).
+            echo 'layout=legacy' >> "$GITHUB_OUTPUT"
+            mkdir "$context/source"
+            git archive HEAD -- deploy/renderer | tar -xf - -C "$context"
+            git archive HEAD -- \
+              engine montage assets skill/h3-talking-avatar tools/studio-service.py \
+              backend/requirements.txt backend/requirements-metadata.txt \
+              backend/studio_control backend/tools/build_contract.py \
+              | tar -xf - -C "$context/source"
+            runtime_fingerprint=$(cd "$context/source" && python3 -c \
+              'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))')
+          fi
           printf 'directory=%s\n' "$context" >> "$GITHUB_OUTPUT"
           printf 'runtime_fingerprint=%s\n' "$runtime_fingerprint" >> "$GITHUB_OUTPUT"
 
@@ -176,7 +217,7 @@ jobs:
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Reuse or build the two Renderer images
+      - name: Reuse or build the selected Renderer image(s)
         id: images
         shell: bash
         env:
@@ -185,10 +226,13 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           IMAGE_VERSION: ${{ steps.ref.outputs.image_version }}
           BUILD_CONTEXT: ${{ steps.context.outputs.directory }}
+          LAYOUT: ${{ steps.context.outputs.layout }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
           STUDIO_SOURCE_ROOT: ${{ vars.STUDIO_RENDERER_SOURCE_ROOT || '/opt/studio' }}
           TARGET_ENV: ${{ inputs.target_env || 'prod' }}
+          REQUESTED_COMPONENTS: ${{ inputs.components || 'all' }}
         run: |
+          set -euo pipefail
           : "${ECR_REGISTRY:?ECR login did not return a registry}"
           : "${ECR_REPOSITORY:?Configure AWS_ECR_REPOSITORY}"
           if [[ "$TARGET_ENV" != "prod" && "$TARGET_ENV" != "dev" ]]; then
@@ -201,10 +245,37 @@ jobs:
           fi
           repository="$ECR_REPOSITORY/$TARGET_ENV"
           image="$ECR_REGISTRY/$repository"
-          components=(adapter pipeline)
+          if [[ "$LAYOUT" == "legacy" ]]; then
+            components=(adapter pipeline)
+          elif [[ "$REQUESTED_COMPONENTS" == "adapter" ]]; then
+            components=(adapter)
+          elif [[ "$REQUESTED_COMPONENTS" == "pipeline" ]]; then
+            components=(pipeline)
+          else
+            components=(adapter pipeline)
+          fi
+
+          # Optional cached pipeline-base image (new layout only).
+          pipeline_base_arg=()
+          if [[ "$LAYOUT" == "separated" && -f deploy/renderer/pipeline-base.Dockerfile ]] && printf '%s\n' "${components[@]}" | grep -qx pipeline; then
+            base_hash=$(sha256sum deploy/renderer/pipeline-base.Dockerfile backend/requirements.txt backend/requirements-metadata.txt | sha256sum | cut -c1-16)
+            base_tag="pipeline-base-$base_hash"
+            base_ref="$image:$base_tag"
+            if aws ecr batch-get-image --registry-id "${ECR_REGISTRY%%.*}" \
+              --repository-name "$repository" --image-ids "imageTag=$base_tag" --output json \
+              | jq -e '.failures == [] and (.images | length == 1)' > /dev/null; then
+              printf 'Reusing cached %s\n' "$base_tag"
+            else
+              printf 'Building %s\n' "$base_tag"
+              docker buildx build --platform linux/amd64 --push \
+                --file "$BUILD_CONTEXT/pipeline/deploy/renderer/pipeline-base.Dockerfile" \
+                --tag "$base_ref" "$BUILD_CONTEXT/pipeline"
+            fi
+            pipeline_base_arg=(--build-arg "PIPELINE_BASE_IMAGE=$base_ref")
+          fi
+
           tags=()
           digests=()
-          # Verify both existing tags before publishing either image.
           for index in "${!components[@]}"; do
             component="${components[$index]}"
             digests[$index]=''
@@ -251,19 +322,28 @@ jobs:
               printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
               continue
             fi
+            cdir="$BUILD_CONTEXT"
+            if [[ "$LAYOUT" == "separated" ]]; then
+              cdir="$BUILD_CONTEXT/$component"
+            fi
+            extra_args=()
+            if [[ "$component" == "pipeline" && ${#pipeline_base_arg[@]} -gt 0 ]]; then
+              extra_args=("${pipeline_base_arg[@]}")
+            fi
             metadata="$RUNNER_TEMP/$component-build.json"
             docker buildx build --platform linux/amd64 --push \
-              --file "$BUILD_CONTEXT/deploy/renderer/$component.Dockerfile" \
+              --file "$cdir/deploy/renderer/$component.Dockerfile" \
               --build-arg "STUDIO_SOURCE_ROOT=$STUDIO_SOURCE_ROOT" \
+              "${extra_args[@]}" \
               --label "org.opencontainers.image.revision=$SOURCE_SHA" \
               --label "com.seechange.studio.renderer.component=$component" \
               --label "com.seechange.studio.renderer.runtime=$RUNTIME_FINGERPRINT" \
-              --tag "$tagged_image" --metadata-file "$metadata" "$BUILD_CONTEXT"
+              --tag "$tagged_image" --metadata-file "$metadata" "$cdir"
             digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
             printf '%s_image=%s@%s\n' "$component" "$image" "$digest" >> "$GITHUB_OUTPUT"
           done
 
-      - name: Deploy the digest pair on Windows and wait for the result
+      - name: Deploy the selected image(s) on Windows and wait for the result
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
@@ -275,16 +355,31 @@ jobs:
           PIPELINE_IMAGE_TAG: ${{ steps.images.outputs.pipeline_image_tag }}
           RUNTIME_FINGERPRINT: ${{ steps.context.outputs.runtime_fingerprint }}
           TARGET_ENV: ${{ inputs.target_env || 'prod' }}
+          REQUESTED_COMPONENTS: ${{ inputs.components || 'all' }}
         run: |
           set -euo pipefail
           repository=Seechange-edu/seechange-studio
           # The target workflow runs from the selected Studio commit, which can be an older release.
           target_workflow=$(git show 'HEAD:.github/workflows/renderer-apply.yml')
           if grep -Fqx '# studio-renderer-image-reference: tag@digest' <<< "$target_workflow"; then
-            ADAPTER_IMAGE="${ADAPTER_IMAGE_TAG}@${ADAPTER_IMAGE##*@}"
-            PIPELINE_IMAGE="${PIPELINE_IMAGE_TAG}@${PIPELINE_IMAGE##*@}"
+            if [[ -n "$ADAPTER_IMAGE" ]]; then
+              ADAPTER_IMAGE="${ADAPTER_IMAGE_TAG}@${ADAPTER_IMAGE##*@}"
+            fi
+            if [[ -n "$PIPELINE_IMAGE" ]]; then
+              PIPELINE_IMAGE="${PIPELINE_IMAGE_TAG}@${PIPELINE_IMAGE##*@}"
+            fi
           fi
-          if grep -q 'target_env:' <<< "$target_workflow"; then
+          if grep -Eq '^[[:space:]]+components:[[:space:]]*$' <<< "$target_workflow"; then
+            payload=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
+              --arg components "$REQUESTED_COMPONENTS" \
+              --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
+              --arg fingerprint "$RUNTIME_FINGERPRINT" --arg env "$TARGET_ENV" \
+              '{ref: $ref, inputs: {
+                source_sha: $sha, components: $components,
+                adapter_image: $adapter, pipeline_image: $pipeline,
+                runtime_fingerprint: $fingerprint, deploy_prod: "true", target_env: $env
+              }}')
+          elif grep -Eq '^[[:space:]]+target_env:[[:space:]]*$' <<< "$target_workflow"; then
             payload=$(jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" \
               --arg adapter "$ADAPTER_IMAGE" --arg pipeline "$PIPELINE_IMAGE" \
               --arg fingerprint "$RUNTIME_FINGERPRINT" --arg env "$TARGET_ENV" \
@@ -306,7 +401,6 @@ jobs:
               "repos/$repository/actions/workflows/renderer-apply.yml/dispatches" --input - |
             jq -er '.workflow_run_id | select(type == "number")')
           printf 'Windows deployment: https://github.com/%s/actions/runs/%s\n' "$repository" "$run_id"
-          # Wait briefly for the newly dispatched run to become visible across GitHub API read replicas.
           max_attempts=15
           for attempt in $(seq 1 "$max_attempts"); do
             if err=$(gh api "repos/$repository/actions/runs/$run_id?exclude_pull_requests=true" 2>&1 >/dev/null); then

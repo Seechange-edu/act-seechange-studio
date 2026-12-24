@@ -112,7 +112,11 @@ jobs:
             cp -- "$incoming/$asset" backend/runtime-source.tar.gz
           fi
           if [ "$ACTIVE_PROFILE" = prod ] && [ -f deploy/renderer/apply-prod.cjs ]; then
-            source_fingerprint=$(python -c 'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))')
+            if [ -f shared/studio_contract/state_contract.py ]; then
+              source_fingerprint=$(python -c 'from shared.studio_contract.state_contract import code_fingerprint; print(code_fingerprint("."))')
+            else
+              source_fingerprint=$(python -c 'from backend.studio_control.state_contract import code_fingerprint; print(code_fingerprint("."))')
+            fi
             relay_fingerprint=$(tar -xOzf backend/runtime-source.tar.gz runtime-manifest.json | jq -er '.code_sha256')
             if [ "$source_fingerprint" != "$relay_fingerprint" ]; then
               echo '::error::The Relay runtime bundle does not match the source being built for Renderer.'
